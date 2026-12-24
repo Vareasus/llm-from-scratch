@@ -1,0 +1,21 @@
+{
+  "vocab_size": 8192,
+  "train_mb": 100.0,
+  "train_seconds": 41.9,
+  "valid_bytes": 22502601,
+  "valid_tokens": 5338939,
+  "bytes_per_token": 4.215,
+  "encode_mb_per_s": 5.47,
+  "longest_tokens": [
+    " anticipation",
+    " surroundings",
+    " uncomfortable",
+    " compassionate",
+    " understanding",
+    " neighbourhood",
+    " Unfortunately",
+    " determination",
+    " encouragement",
+    " accomplishment"
+  ]
+}
