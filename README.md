@@ -15,7 +15,7 @@ behind it.
 |---|---|---|
 | 1 | Byte-level BPE tokenizer (training, encoding, special tokens) | done |
 | 2 | Model: embeddings, RMSNorm, RoPE, causal GQA attention, SwiGLU | done |
-| 3 | Training loop: AdamW, warmup + cosine, grad clipping, mixed precision, grad accumulation | planned |
+| 3 | Training loop: AdamW, warmup + cosine, grad clipping, mixed precision, grad accumulation | done |
 | 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | planned |
 | 5 | Train a ~15.7M model on TinyStories | planned |
 | 6 | Inference: KV cache, temperature / top-k / top-p sampling, speed benchmark | planned |
@@ -233,6 +233,60 @@ test checks that the loss at initialization is ln(8192) ≈ 9.01 (the
 uniform-prediction loss), and another overfits one sequence to near zero
 loss as a sanity check that the whole graph trains.
 
+## Step 3: the training loop
+
+Code: [`llm/optim.py`](llm/optim.py), [`llm/data.py`](llm/data.py), [`llm/train.py`](llm/train.py),
+tests: [`tests/test_optim.py`](tests/test_optim.py), [`tests/test_data.py`](tests/test_data.py), [`tests/test_train.py`](tests/test_train.py).
+
+### Data
+
+`scripts/prepare_data.py` tokenizes each split once, with a process pool, into a
+flat `uint16` file (the 8,192-token vocabulary fits in 16 bits), with
+`<|endoftext|>` after every story. Training reads random windows of T + 1
+tokens through `np.memmap`: x is the first T, y the last T, so one window
+gives T next-token examples and the 2.2 GB corpus never has to fit in RAM.
+
+### Optimizer and schedule
+
+| Setting | Value | Why |
+|---|---|---|
+| Optimizer | AdamW, β = (0.9, 0.95) | decoupled weight decay; β₂ = 0.95 adapts faster than 0.999, the usual Transformer choice |
+| Weight decay | 0.1 on matrices, 0 on RMSNorm gains | decaying a norm gain only shrinks activations |
+| LR | linear warmup 500 steps to 1e-3, cosine to 1e-4 | Adam's moment estimates are empty at the start; cosine ends training at a low LR |
+| Gradient clipping | global L2 norm 1.0 | one bad batch cannot throw the weights far away |
+| Batch | 8 sequences × 16 accumulation steps × 512 tokens = 65,536 tokens/step | see below |
+
+### Mixed precision and gradient accumulation
+
+On CUDA, matmuls run under `torch.autocast` in bf16 while weights and
+optimizer state stay float32, so small updates are not rounded away. The loss
+and the softmax are computed in float32. bf16 has float32's exponent range and
+needs no loss scaling; `--dtype fp16` turns on `GradScaler` for GPUs without
+bf16.
+
+Each micro-batch loss is divided by the number of accumulation steps before
+`backward()`, so the summed gradient equals the gradient of the mean loss over
+the whole 65k-token batch (a test checks this against one large batch). The
+micro-batch size is a memory decision only: the attention in this code stores
+a B·H·T·T score matrix per layer, and on a 6 GB RTX 4050 laptop GPU:
+
+| Micro-batch × accumulation | Peak memory | Throughput |
+|---|---|---|
+| 32 × 2 | 7.2 GB (spills into shared memory) | 6k tokens/s |
+| 16 × 8 | 3.7 GB | 26k tokens/s |
+| 8 × 16 | 2.0 GB | 28k tokens/s |
+
+### Logging, evaluation and checkpoints
+
+Every `--log-interval` steps the terminal shows step, epoch (tokens seen /
+tokens in the train file), loss, LR, gradient norm, throughput and ETA, and
+the same values are appended to `runs/<run>/log.jsonl`. Validation loss is
+measured on a fixed set of batches so successive evaluations are comparable.
+`last.pt` holds model, optimizer, scaler, step and the data-sampling RNG
+state; `best.pt` is the checkpoint with the lowest validation loss. Ctrl+C
+saves `last.pt`, and a test checks that interrupting and resuming with
+`--resume` reproduces the losses of an uninterrupted run.
+
 ## Usage
 
 ```bash
@@ -245,7 +299,19 @@ python -m scripts.download_tinystories
 # train the 8k tokenizer on the first 100 MB of the train split,
 # then report bytes per token on the validation split
 python -m scripts.train_tokenizer --vocab-size 8192 --max-mb 100
+
+# tokenize train and valid into data/tinystories/{train,valid}.bin
+python -m scripts.prepare_data
+
+# train; progress prints every 10 steps, Ctrl+C saves a checkpoint
+python -m scripts.train --max-steps 200 --eval-interval 50   # short smoke run
+python -m scripts.train                                       # full run
+python -m scripts.train --resume                              # continue runs/tinystories-15m/last.pt
 ```
+
+For the GPU, install a CUDA build of PyTorch, e.g.
+`pip install torch --index-url https://download.pytorch.org/whl/cu132`;
+`python -c "import torch; print(torch.cuda.is_available())"` should print `True`.
 
 ```python
 from llm.tokenizer import BPETokenizer
@@ -276,6 +342,7 @@ logits = model(torch.tensor([ids]))       # (1, T, 8192)
 - Zhang, Sennrich. *Root Mean Square Layer Normalization*, 2019.
 - Shazeer. *GLU Variants Improve Transformer*, 2020.
 - Press, Wolf. *Using the Output Embedding to Improve Language Models*, 2017.
+- Loshchilov, Hutter. *Decoupled Weight Decay Regularization*, 2019 (AdamW).
 - Ainslie et al. *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*, 2023.
 
 ## License
