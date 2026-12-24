@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from llm.config import ModelConfig
-from llm.generate import generate, load_checkpoint, sample_next
+from llm.generate import generate, load_checkpoint, sample_next, top_p_filter
 from llm.model import Transformer
 
 
@@ -81,7 +81,40 @@ def test_load_checkpoint_roundtrip(tmp_path):
         assert torch.equal(model(x), loaded(x))
 
 
-@pytest.mark.parametrize("kwargs", [{"top_k": 0}, {"temperature": -1.0}])
+def test_top_p_keeps_the_smallest_nucleus():
+    # probabilities 0.5, 0.3, 0.15, 0.05
+    logits = torch.tensor([[0.5, 0.3, 0.15, 0.05]]).log()
+    kept = lambda p: torch.isfinite(top_p_filter(logits, p))[0].tolist()  # noqa: E731
+    assert kept(0.4) == [True, False, False, False]
+    assert kept(0.5) == [True, False, False, False]  # 0.5 alone already reaches 0.5
+    assert kept(0.6) == [True, True, False, False]
+    assert kept(0.9) == [True, True, True, False]
+    assert kept(0.99) == [True, True, True, True]
+
+
+def test_top_p_works_on_unsorted_rows_and_keeps_kept_logits():
+    logits = torch.tensor([[0.0, 3.0, 1.0, 2.0], [5.0, -1.0, 0.0, 4.9]])
+    out = top_p_filter(logits, 0.7)
+    keep = torch.isfinite(out)
+    assert keep.tolist() == [[False, True, False, True], [True, False, False, True]]
+    assert torch.equal(out[keep], logits[keep])
+
+
+def test_top_p_tiny_is_greedy():
+    logits = torch.randn(5, 100)
+    g = torch.Generator().manual_seed(0)
+    assert torch.equal(sample_next(logits, 1.0, top_p=1e-6, generator=g), logits.argmax(-1))
+
+
+def test_top_p_samples_only_inside_the_nucleus_with_renormalized_probs():
+    logits = torch.tensor([[0.5, 0.3, 0.15, 0.05]]).log()
+    g = torch.Generator().manual_seed(0)
+    draws = torch.cat([sample_next(logits, 1.0, top_p=0.6, generator=g) for _ in range(20000)])
+    freq = torch.bincount(draws, minlength=4).float() / len(draws)
+    assert torch.allclose(freq, torch.tensor([0.625, 0.375, 0.0, 0.0]), atol=0.015)
+
+
+@pytest.mark.parametrize("kwargs", [{"top_k": 0}, {"temperature": -1.0}, {"top_p": 0.0}, {"top_p": 1.5}])
 def test_invalid_settings_are_rejected(kwargs):
     with pytest.raises(ValueError):
         sample_next(torch.randn(1, 10), **kwargs)
