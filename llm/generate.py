@@ -1,8 +1,8 @@
-"""Autoregressive sampling, the simple way: rerun the whole context for every token.
+"""Autoregressive sampling: temperature, top-k and top-p, with or without a KV cache.
 
-This is O(T^2) work per generated sequence because the keys and values of the
-prefix are recomputed at every step. Step 6 replaces it with a KV cache; this
-version stays as the reference that the cached one must reproduce.
+Without the cache every new token reruns the whole context, so the keys and
+values of the prefix are recomputed at every step. That version stays as the
+reference: with the cache, greedy decoding must give the same tokens.
 """
 
 from pathlib import Path
@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 
 from .config import ModelConfig
-from .model import Transformer
+from .model import KVCache, Transformer
 
 
 def sample_next(logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None,
@@ -60,13 +60,22 @@ def top_p_filter(logits: torch.Tensor, top_p: float) -> torch.Tensor:
 @torch.no_grad()
 def generate(model: Transformer, ids: list[int], max_new_tokens: int, temperature: float = 1.0,
              top_k: int | None = None, stop_id: int | None = None,
-             generator: torch.Generator | None = None, top_p: float | None = None) -> list[int]:
+             generator: torch.Generator | None = None, top_p: float | None = None,
+             use_cache: bool = True) -> list[int]:
     """Extend `ids` by up to `max_new_tokens` tokens; stop early after emitting `stop_id`.
 
     Returns only the new tokens (the stop token included, if it was produced).
-    The context is cropped to the last max_seq_len tokens once it gets longer.
+
+    Once the context is longer than max_seq_len, the reference path keeps the
+    last max_seq_len tokens and reruns them for every token. The cached path
+    instead keeps the last max_seq_len // 2 tokens, refills the cache with
+    them in one forward pass and continues. RoPE positions are absolute, so
+    cached keys cannot simply be shifted left. The two paths agree as long as
+    the context fits in max_seq_len.
     """
     model.eval()
+    if use_cache:
+        return _generate_cached(model, ids, max_new_tokens, temperature, top_k, stop_id, generator, top_p)
     device = next(model.parameters()).device
     ctx = torch.tensor([ids], dtype=torch.long, device=device)
     out: list[int] = []
@@ -77,6 +86,29 @@ def generate(model: Transformer, ids: list[int], max_new_tokens: int, temperatur
         if stop_id is not None and out[-1] == stop_id:
             break
         ctx = torch.cat([ctx, nxt.view(1, 1)], dim=1)
+    return out
+
+
+def _generate_cached(model, ids, max_new_tokens, temperature, top_k, stop_id, generator, top_p) -> list[int]:
+    p = next(model.parameters())
+    max_len = model.cfg.max_seq_len
+    cache = KVCache(model.cfg, batch_size=1, device=p.device, dtype=p.dtype)
+
+    def prefill(tokens: list[int]) -> torch.Tensor:
+        cache.reset()
+        return model(torch.tensor([tokens], dtype=torch.long, device=p.device), cache)[:, -1, :]
+
+    logits = prefill(ids[-max_len:])  # the whole prompt in one forward pass
+    out: list[int] = []
+    for i in range(max_new_tokens):
+        nxt = sample_next(logits, temperature, top_k, generator, top_p)
+        out.append(int(nxt))
+        if (stop_id is not None and out[-1] == stop_id) or i == max_new_tokens - 1:
+            break
+        if cache.pos == max_len:  # full: keep the newest half and refill
+            logits = prefill((ids + out)[-(max_len // 2):])
+        else:  # one new token: q, k, v for one position, attention over all cached ones
+            logits = model(nxt.view(1, 1), cache)[:, -1, :]
     return out
 
 

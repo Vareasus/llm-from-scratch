@@ -73,6 +73,46 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     return x if n_rep == 1 else x.repeat_interleave(n_rep, dim=1)
 
 
+class KVCache:
+    """Keys and values of all past positions, for every layer, so that
+    generating token t only computes q, k, v for token t itself.
+
+    Without it, each new token reruns the whole prefix: the keys and values of
+    positions 0..t-1 do not change when token t is appended (causal mask), so
+    recomputing them is pure waste. With it, a forward pass over T new tokens
+    writes their k, v at positions pos..pos+T-1 and attends over 0..pos+T-1.
+
+    Buffers are allocated once at full size, (n_layers, B, K, max_len, d) for
+    keys and the same for values. They hold the K key/value heads before
+    repeat_kv, so GQA makes the cache H / K times smaller than multi-head
+    attention would.
+    """
+
+    def __init__(self, cfg: ModelConfig, batch_size: int, max_len: int | None = None,
+                 device: torch.device | str = "cpu", dtype: torch.dtype = torch.float32):
+        self.max_len = max_len or cfg.max_seq_len
+        if self.max_len > cfg.max_seq_len:
+            raise ValueError(f"max_len {self.max_len} exceeds max_seq_len {cfg.max_seq_len}")
+        shape = (cfg.n_layers, batch_size, cfg.n_kv_heads, self.max_len, cfg.head_dim)
+        self.k = torch.zeros(shape, device=device, dtype=dtype)
+        self.v = torch.zeros(shape, device=device, dtype=dtype)
+        self.pos = 0  # number of positions filled
+
+    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Store k, v (B, K, T, d) for the next T positions; return keys and values of all positions so far."""
+        end = self.pos + k.size(2)
+        self.k[layer, :, :, self.pos:end] = k
+        self.v[layer, :, :, self.pos:end] = v
+        return self.k[layer, :, :, :end], self.v[layer, :, :, :end]
+
+    def reset(self) -> None:
+        self.pos = 0
+
+    @property
+    def nbytes(self) -> int:
+        return self.k.nbytes + self.v.nbytes
+
+
 class CausalSelfAttention(nn.Module):
     """Multi-head causal self-attention with grouped-query attention (GQA).
 
@@ -99,9 +139,11 @@ class CausalSelfAttention(nn.Module):
         self.keep_attn = False  # set True to store the attention probabilities (for plotting)
         self.attn: torch.Tensor | None = None
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                cache: KVCache | None = None, layer: int = 0) -> torch.Tensor:
         B, T, _ = x.shape
         H, K, d = self.n_heads, self.n_kv_heads, self.head_dim
+        start = 0 if cache is None else cache.pos  # absolute position of x[:, 0]
 
         # Project and split into heads: (B, T, H*d) -> (B, H, T, d).
         q = self.wq(x).view(B, T, H, d).transpose(1, 2)
@@ -109,17 +151,26 @@ class CausalSelfAttention(nn.Module):
         v = self.wv(x).view(B, T, K, d).transpose(1, 2)
 
         # Position enters only through q and k, as a rotation; v is untouched.
+        # Keys are cached after the rotation, so a cached key keeps the
+        # position it was computed at.
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if cache is not None:
+            k, v = cache.update(layer, k, v)  # (B, K, S, d) with S = start + T
+        S = k.size(2)
         k, v = repeat_kv(k, H // K), repeat_kv(v, H // K)
 
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(d)  # (B, H, T, T)
-        mask = torch.ones(T, T, dtype=torch.bool, device=x.device).triu(1)
-        scores = scores.masked_fill(mask, float("-inf"))
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(d)  # (B, H, T, S)
+        # Query i sits at absolute position start + i and may see keys 0..start + i.
+        # A single query (T = 1, one decoding step) is the newest position and
+        # sees every key, so it needs no mask.
+        if T > 1:
+            mask = torch.ones(T, S, dtype=torch.bool, device=x.device).triu(start + 1)
+            scores = scores.masked_fill(mask, float("-inf"))
         probs = torch.softmax(scores.float(), dim=-1).type_as(q)
         if self.keep_attn:
             self.attn = probs.detach()
 
-        out = probs @ v  # (B, H, T, d)
+        out = probs @ v  # (B, H, T, S) @ (B, H, S, d) -> (B, H, T, d)
         out = out.transpose(1, 2).reshape(B, T, H * d)  # concatenate heads
         return self.wo(out)
 
@@ -163,8 +214,9 @@ class Block(nn.Module):
         self.ffn_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.ffn = SwiGLU(cfg)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), cos, sin)
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                cache: KVCache | None = None, layer: int = 0) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x), cos, sin, cache, layer)
         x = x + self.ffn(self.ffn_norm(x))
         return x
 
@@ -209,12 +261,18 @@ class Transformer(nn.Module):
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())  # parameters() counts a tied weight once
 
-    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+    def forward(self, idx: torch.Tensor, cache: KVCache | None = None) -> torch.Tensor:
+        """With a cache, idx holds the next T tokens after the cache.pos already
+        stored, and the cache is advanced by T."""
         B, T = idx.shape
-        if T > self.cfg.max_seq_len:
-            raise ValueError(f"sequence length {T} exceeds max_seq_len {self.cfg.max_seq_len}")
-        cos, sin = self.rope_cos[:T], self.rope_sin[:T]
+        start = 0 if cache is None else cache.pos
+        limit = self.cfg.max_seq_len if cache is None else cache.max_len
+        if start + T > limit:
+            raise ValueError(f"sequence length {start + T} exceeds {limit}")
+        cos, sin = self.rope_cos[start:start + T], self.rope_sin[start:start + T]
         x = self.tok_emb(idx)  # (B, T, D); no position embedding, RoPE handles position
-        for block in self.blocks:
-            x = block(x, cos, sin)
+        for i, block in enumerate(self.blocks):
+            x = block(x, cos, sin, cache, i)
+        if cache is not None:
+            cache.pos += T
         return self.lm_head(self.norm(x))  # (B, T, V)
