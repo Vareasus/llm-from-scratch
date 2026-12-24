@@ -170,12 +170,22 @@ def test_model_is_causal():
 
 
 def test_initial_loss_is_close_to_uniform():
-    """At init the logits are near zero, so cross-entropy is about ln(V)."""
-    model = Transformer(ModelConfig())
-    idx = torch.randint(0, 8192, (2, 64))
-    logits = model(idx)
-    loss = F.cross_entropy(logits[:, :-1].reshape(-1, 8192), idx[:, 1:].reshape(-1))
-    assert abs(loss.item() - math.log(8192)) < 0.1
+    """At init the loss is close to the uniform-prediction loss ln(V).
+
+    Not exactly: the final RMSNorm gives h unit RMS (|h|^2 = D), and the tied
+    output weights are N(0, 0.02^2), so each logit h . e_v is ~N(0, s^2) with
+    s^2 = D * 0.02^2 = 0.154. For a random target, E[logsumexp] - E[z_target]
+    = ln V + s^2 / 2, i.e. 9.011 + 0.077 = 9.088.
+    """
+    torch.manual_seed(0)  # independent of which tests ran before
+    cfg = ModelConfig()
+    model = Transformer(cfg)
+    idx = torch.randint(0, cfg.vocab_size, (4, 128))
+    with torch.no_grad():
+        logits = model(idx)
+    loss = F.cross_entropy(logits[:, :-1].reshape(-1, cfg.vocab_size), idx[:, 1:].reshape(-1))
+    expected = math.log(cfg.vocab_size) + cfg.d_model * 0.02**2 / 2
+    assert abs(loss.item() - expected) < 0.05
 
 
 def test_every_parameter_gets_a_gradient():
