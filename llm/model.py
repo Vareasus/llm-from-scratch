@@ -12,6 +12,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from llm.config import ModelConfig
 
@@ -121,3 +122,48 @@ class CausalSelfAttention(nn.Module):
         out = probs @ v  # (B, H, T, d)
         out = out.transpose(1, 2).reshape(B, T, H * d)  # concatenate heads
         return self.wo(out)
+
+
+class SwiGLU(nn.Module):
+    """Gated feed-forward network (Shazeer, 2020).
+
+        FFN(x) = W_down( silu(W_gate x) * (W_up x) )
+
+    The gate decides, per hidden unit, how much of W_up x passes through.
+    It has three matrices instead of two, so the hidden size is about 8/3 * D
+    instead of 4 * D to keep the parameter count comparable to a GELU MLP.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.w_gate = nn.Linear(cfg.d_model, cfg.ffn_hidden, bias=False)
+        self.w_up = nn.Linear(cfg.d_model, cfg.ffn_hidden, bias=False)
+        self.w_down = nn.Linear(cfg.ffn_hidden, cfg.d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class Block(nn.Module):
+    """Pre-norm Transformer block.
+
+        h = x + Attention(RMSNorm(x))
+        y = h + FFN(RMSNorm(h))
+
+    Normalizing the input of each sublayer (not its output, as in the
+    original Transformer) leaves an un-normalized identity path from the
+    embeddings to the last layer. Gradients flow through it directly, which
+    is why deep pre-norm models train without learning-rate warmup tricks.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.attn_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.attn = CausalSelfAttention(cfg)
+        self.ffn_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.ffn = SwiGLU(cfg)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x), cos, sin)
+        x = x + self.ffn(self.ffn_norm(x))
+        return x
