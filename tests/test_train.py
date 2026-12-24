@@ -95,6 +95,36 @@ def test_ctrl_c_then_resume_reproduces_an_uninterrupted_run(tmp_path):
         assert r["loss"] == pytest.approx(f["loss"], rel=1e-5)
 
 
+def test_second_ctrl_c_during_save_is_ignored(tmp_path, monkeypatch):
+    """While the checkpoint is written after Ctrl+C, SIGINT is ignored, then restored."""
+    import signal
+
+    import llm.train as train_mod
+
+    tr, _ = cyclic_data(tmp_path)
+    seen = []
+    real_save = train_mod.save_checkpoint
+
+    def save_and_record(*args, **kwargs):
+        seen.append(signal.getsignal(signal.SIGINT))
+        real_save(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "save_checkpoint", save_and_record)
+    before = signal.getsignal(signal.SIGINT)
+
+    def interrupt_at_10(line: str) -> None:
+        if line.startswith("step     10/"):
+            raise KeyboardInterrupt
+
+    lines = []
+    train(MODEL, quick_cfg(max_steps=40, ckpt_interval=1000), tr, None, tmp_path / "r",
+          log=lambda s: (lines.append(s), interrupt_at_10(s)))
+    assert seen == [signal.SIG_IGN]
+    assert signal.getsignal(signal.SIGINT) is before
+    assert any("saved" in l and "step 10" in l for l in lines)
+    assert (tmp_path / "r" / "last.pt").exists() and not (tmp_path / "r" / "last.tmp").exists()
+
+
 def test_evaluate_is_deterministic(tmp_path):
     tr, va = cyclic_data(tmp_path)
     model = Transformer(MODEL)

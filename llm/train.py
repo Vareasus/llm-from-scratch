@@ -10,6 +10,8 @@ is "as many tokens as the dataset has", not a strict permutation).
 import contextlib
 import json
 import math
+import signal
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -98,6 +100,19 @@ def save_checkpoint(path: Path, model, optimizer, scaler, step: int, model_cfg, 
         tmp,
     )
     tmp.replace(path)  # never leave a half-written checkpoint behind
+
+
+@contextlib.contextmanager
+def _ignore_sigint():
+    """Ignore Ctrl+C inside the block (only possible from the main thread)."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _fmt_time(s: float) -> str:
@@ -223,8 +238,12 @@ def train(
                 save_checkpoint(ckpt_path, model, optimizer, scaler, step, model_cfg, cfg, gen, best_val)
     except KeyboardInterrupt:
         # Ctrl+C in the terminal: keep the progress so --resume can continue.
-        save_checkpoint(ckpt_path, model, optimizer, scaler, step, model_cfg, cfg, gen, best_val)
-        log(f"\ninterrupted, saved {ckpt_path} at step {step}; continue with --resume")
+        # A second Ctrl+C while the ~190 MB checkpoint is being written would
+        # abort the save halfway, so ignore it until the file is complete.
+        log(f"\ninterrupted at step {step}, saving checkpoint (do not press Ctrl+C again)...")
+        with _ignore_sigint():
+            save_checkpoint(ckpt_path, model, optimizer, scaler, step, model_cfg, cfg, gen, best_val)
+        log(f"saved {ckpt_path} at step {step}; continue with --resume")
     finally:
         log_file.close()
     log(f"done in {_fmt_time(time.perf_counter() - t_start)}")
