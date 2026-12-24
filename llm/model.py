@@ -8,8 +8,12 @@ Shape notation: B batch, T sequence length, D d_model, H query heads,
 K key/value heads, d head dimension (d_k), F SwiGLU hidden size, V vocab.
 """
 
+import math
+
 import torch
 import torch.nn as nn
+
+from llm.config import ModelConfig
 
 
 class RMSNorm(nn.Module):
@@ -61,3 +65,59 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     cos / sin are the rows for the positions of x, shape (T, d).
     """
     return (x.float() * cos + rotate_half(x.float()) * sin).type_as(x)
+
+
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """(B, K, T, d) -> (B, K * n_rep, T, d): each KV head serves n_rep consecutive query heads."""
+    return x if n_rep == 1 else x.repeat_interleave(n_rep, dim=1)
+
+
+class CausalSelfAttention(nn.Module):
+    """Multi-head causal self-attention with grouped-query attention (GQA).
+
+    H query heads share K key/value heads (H / K query heads per group).
+    K = H is standard multi-head attention, K = 1 is multi-query attention.
+    Fewer KV heads means smaller W_k / W_v and a K-times smaller KV cache,
+    at little quality cost (Ainslie et al., 2023).
+
+        Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k) + M) V
+
+    M is the causal mask (-inf above the diagonal), so token t only attends
+    to tokens 0..t. Dividing by sqrt(d_k) keeps the logits at unit variance
+    when q and k have unit-variance entries; without it the softmax saturates
+    as d_k grows and its gradients vanish.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.n_heads, self.n_kv_heads, self.head_dim = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        self.wq = nn.Linear(cfg.d_model, cfg.n_heads * cfg.head_dim, bias=False)
+        self.wk = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
+        self.wv = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
+        self.wo = nn.Linear(cfg.n_heads * cfg.head_dim, cfg.d_model, bias=False)
+        self.keep_attn = False  # set True to store the attention probabilities (for plotting)
+        self.attn: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        B, T, _ = x.shape
+        H, K, d = self.n_heads, self.n_kv_heads, self.head_dim
+
+        # Project and split into heads: (B, T, H*d) -> (B, H, T, d).
+        q = self.wq(x).view(B, T, H, d).transpose(1, 2)
+        k = self.wk(x).view(B, T, K, d).transpose(1, 2)
+        v = self.wv(x).view(B, T, K, d).transpose(1, 2)
+
+        # Position enters only through q and k, as a rotation; v is untouched.
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        k, v = repeat_kv(k, H // K), repeat_kv(v, H // K)
+
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(d)  # (B, H, T, T)
+        mask = torch.ones(T, T, dtype=torch.bool, device=x.device).triu(1)
+        scores = scores.masked_fill(mask, float("-inf"))
+        probs = torch.softmax(scores.float(), dim=-1).type_as(q)
+        if self.keep_attn:
+            self.attn = probs.detach()
+
+        out = probs @ v  # (B, H, T, d)
+        out = out.transpose(1, 2).reshape(B, T, H * d)  # concatenate heads
+        return self.wo(out)
