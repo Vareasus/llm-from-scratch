@@ -1,6 +1,9 @@
+import pytest
 import torch
+import torch.nn.functional as F
 
-from llm.model import RMSNorm, apply_rope, rope_cache
+from llm.config import ModelConfig
+from llm.model import CausalSelfAttention, RMSNorm, apply_rope, repeat_kv, rope_cache
 
 torch.manual_seed(0)
 
@@ -63,3 +66,61 @@ def test_rope_dot_product_depends_only_on_relative_position():
 
     torch.testing.assert_close(score(5, 2), score(40, 37), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(score(10, 10), score(0, 0), atol=1e-5, rtol=1e-5)
+
+
+SMALL = ModelConfig(vocab_size=97, d_model=48, n_layers=2, n_heads=6, n_kv_heads=2, ffn_hidden=64, max_seq_len=32)
+
+
+def _attn_inputs(cfg, T=10, B=2):
+    cos, sin = rope_cache(cfg.head_dim, cfg.max_seq_len)
+    return torch.randn(B, T, cfg.d_model), cos[:T], sin[:T]
+
+
+def test_repeat_kv_maps_query_head_to_its_group():
+    x = torch.arange(2).view(1, 2, 1, 1).float()  # kv head 0, kv head 1
+    assert repeat_kv(x, 3).flatten().tolist() == [0, 0, 0, 1, 1, 1]
+
+
+@pytest.mark.parametrize("n_kv_heads", [1, 2, 3, 6])
+def test_attention_matches_pytorch_sdpa(n_kv_heads):
+    cfg = ModelConfig(**{**SMALL.__dict__, "n_kv_heads": n_kv_heads})
+    attn = CausalSelfAttention(cfg)
+    x, cos, sin = _attn_inputs(cfg)
+    B, T, _ = x.shape
+    H, K, d = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+    q = apply_rope(attn.wq(x).view(B, T, H, d).transpose(1, 2), cos, sin)
+    k = apply_rope(attn.wk(x).view(B, T, K, d).transpose(1, 2), cos, sin)
+    v = attn.wv(x).view(B, T, K, d).transpose(1, 2)
+    ref = F.scaled_dot_product_attention(q, repeat_kv(k, H // K), repeat_kv(v, H // K), is_causal=True)
+    ref = attn.wo(ref.transpose(1, 2).reshape(B, T, H * d))
+    torch.testing.assert_close(attn(x, cos, sin), ref, atol=1e-5, rtol=1e-5)
+
+
+def test_attention_is_causal():
+    attn = CausalSelfAttention(SMALL)
+    x, cos, sin = _attn_inputs(SMALL)
+    y = attn(x, cos, sin)
+    x2 = x.clone()
+    x2[:, 6:] = torch.randn_like(x2[:, 6:])  # change the future
+    y2 = attn(x2, cos, sin)
+    torch.testing.assert_close(y[:, :6], y2[:, :6])
+    assert not torch.allclose(y[:, 6:], y2[:, 6:])
+
+
+def test_attention_probabilities_are_lower_triangular_rows_summing_to_one():
+    attn = CausalSelfAttention(SMALL)
+    attn.keep_attn = True
+    x, cos, sin = _attn_inputs(SMALL, T=7)
+    attn(x, cos, sin)
+    p = attn.attn
+    assert p.shape == (2, SMALL.n_heads, 7, 7)
+    torch.testing.assert_close(p.sum(-1), torch.ones(2, SMALL.n_heads, 7))
+    assert torch.all(p.triu(1) == 0)
+
+
+def test_gqa_shrinks_kv_projections():
+    mha = CausalSelfAttention(ModelConfig(n_kv_heads=6))
+    gqa = CausalSelfAttention(ModelConfig(n_kv_heads=2))
+    assert mha.wk.weight.shape == (384, 384)
+    assert gqa.wk.weight.shape == (128, 384)
+    assert sum(p.numel() for p in gqa.parameters()) == ModelConfig().param_count()["attention"]
