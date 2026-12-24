@@ -229,8 +229,10 @@ gradients to flow through.
 All weights start at N(0, 0.02). The two matrices that write into the
 residual stream in each block, W_o and W_down, use std 0.02/√(2·n_layers):
 16 such additions would otherwise grow the residual variance with depth. A
-test checks that the loss at initialization is ln(8192) ≈ 9.01 (the
-uniform-prediction loss), and another overfits one sequence to near zero
+test checks that the loss at initialization is ln(8192) + σ²/2 ≈ 9.09: the
+uniform-prediction loss ln(8192) ≈ 9.01, plus a small term because each
+initial logit is h·e_v with |h|² = 384 (after RMSNorm) and e_v ~ N(0, 0.02²),
+so the logits have variance σ² = 384 · 0.02² ≈ 0.15. Another test overfits one sequence to near zero
 loss as a sanity check that the whole graph trains.
 
 ## Step 3: the training loop
