@@ -2,3 +2,4 @@ torch>=2.3
 numpy>=1.26
 regex>=2024.0
 pytest>=8.0
+matplotlib>=3.8  # scripts/plot_loss.py only
