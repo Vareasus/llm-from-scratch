@@ -39,7 +39,7 @@ def main() -> None:
     print(f"prompt: {args.prompt!r} -> {ids.shape[1]} tokens")
 
     ours = load_hf_checkpoint(args.model_dir).to(args.device)
-    ref = AutoModelForCausalLM.from_pretrained(args.model_dir, torch_dtype=torch.float32, attn_implementation="eager")
+    ref = AutoModelForCausalLM.from_pretrained(args.model_dir, dtype=torch.float32, attn_implementation="eager")
     ref = ref.to(args.device).eval()
     print(f"ours: {ours.num_params():,} params | HF: {sum(p.numel() for p in ref.parameters()):,} params")
 
