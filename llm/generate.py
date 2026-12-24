@@ -45,7 +45,7 @@ def top_p_filter(logits: torch.Tensor, top_p: float) -> torch.Tensor:
     likely tokens whose probabilities sum to at least top_p; set the rest to -inf.
 
     Unlike top-k, the number of candidates adapts to the model's confidence:
-    one or two tokens after "Once upon a", hundreds at the start of a sentence.
+    one token after "Once upon a", hundreds where a story can go many ways.
     """
     sorted_logits, order = torch.sort(logits, dim=-1, descending=True)
     probs = torch.softmax(sorted_logits, dim=-1)

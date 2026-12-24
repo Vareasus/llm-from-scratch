@@ -18,7 +18,7 @@ behind it.
 | 3 | Training loop: AdamW, warmup + cosine, grad clipping, mixed precision, grad accumulation | done |
 | 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | done |
 | 5 | Train a ~15.7M model on TinyStories: val loss 1.250 (perplexity 3.49) after 8,000 steps | done |
-| 6 | Inference: KV cache, temperature / top-k / top-p sampling, speed benchmark | planned |
+| 6 | Inference: KV cache, temperature / top-k / top-p sampling, speed benchmark | done |
 | 7 | Ablations (√d_k scaling, RoPE, residuals), attention maps, memory accounting | planned |
 
 ## Target model
@@ -526,9 +526,166 @@ This is the ordering the TinyStories paper reports: grammar appears first,
 even in models of a few million parameters, while consistency and reasoning
 need larger models.
 
-Generation here reruns the whole context for every new token (no KV cache)
-and reaches 77–103 tokens/s on the GPU. Step 6 adds the cache and measures
-the difference.
+These samples were generated before step 6, by rerunning the whole context
+for every new token, at 77–103 tokens/s on the GPU. Step 6 adds a KV cache
+and measures the difference.
+
+## Step 6: inference
+
+Code: [`llm/generate.py`](llm/generate.py), `KVCache` in [`llm/model.py`](llm/model.py), [`scripts/bench_generate.py`](scripts/bench_generate.py),
+tests: [`tests/test_generate.py`](tests/test_generate.py), [`tests/test_kv_cache.py`](tests/test_kv_cache.py).
+
+### Sampling
+
+At every step the model gives 8,192 logits for the next token, and
+`sample_next` turns them into one token in three stages, in this order:
+
+1. **Temperature** divides the logits by T before the softmax. T < 1
+   sharpens the distribution toward the top tokens, T > 1 flattens it, and
+   T = 0 is treated as greedy decoding (argmax).
+2. **Top-k** keeps the k largest logits and sets the rest to −inf.
+3. **Top-p** (nucleus sampling, Holtzman et al., 2020) sorts the tokens by
+   probability and keeps the smallest prefix whose probabilities sum to at
+   least p. A token is dropped once the mass *before* it already reaches p,
+   so the most likely token always survives.
+
+The token is then drawn from the softmax of what is left, so the
+probabilities of the kept tokens are renormalized. A test checks this with
+20,000 draws.
+
+Why top-p and not only top-k: the number of plausible next tokens changes
+from one position to the next. On 8,192 positions of validation text, the
+trained model's 0.9-nucleus looks like this:
+
+| | top-p 0.5 | top-p 0.9 | top-p 0.95 |
+|---|---|---|---|
+| Median nucleus size | 1 token | 3 tokens | 4 tokens |
+| 90th percentile | 3 | 22 | 52 |
+| Largest | 92 | 942 | 1,572 |
+| Positions where only 1 token is kept | 71% | 31% | 23% |
+
+The median probability of the top token is 0.71. After "Once upon a" the
+0.9-nucleus is one token (" time", p ≈ 1.00). After "...a little girl named
+Lily. She" it is four (" had" 0.39, " loved" 0.29, " lived" 0.14,
+" was" 0.11). Where the story can go many ways it reaches hundreds. A fixed
+k = 50 is too wide in the first two cases and too narrow in the last; a
+nucleus adapts.
+
+Same prompt, same seed, 90 tokens (`generate(..., generator=seed 1)`):
+
+| Setting | Continuation of "Lily wanted to bake a cake for her mom, but" |
+|---|---|
+| greedy | she was not very good at it. She asked her mom to help her, but her mom said no. She said the cake was too big and too hard for Lily. Lily was sad and angry. [...] She took a big spoon and started to stir. She stirred and stirred. She did |
+| T 0.8, top-k 50 | she had to do it fast. She put on her apron and helped her mom mix flour, sugar, eggs, and butter in a big bowl. She added some water, salt, and eggs. She was very proud of her cake. [...] |
+| T 1.0, no filter | she had to do it fast. She put on her apron and helped her mom carefully. Then she got a big bowl and a yellow spoon. She started to stir the cake mix with the spoon. The mix became smooth and round. [...] |
+| T 1.5, no filter | she had to hurry colors on top: pine cones and pumpkins. Lily had a book ofarth flowers in club. "Come Minipping with us, movies for," Samty, taking his dictionary jar from Lily vehicles. [...] |
+| T 1.5, top-p 0.9 | she had to hurry. She ran crazy been pouring milk for the right time, imagining how much flowers would look perfect. Minipping did permit make movies for the party morning, [...] |
+
+Greedy text is coherent but deterministic: a prompt always gives the same
+story. T = 0.8 to 1.0 gives varied, grammatical text. At
+T = 1.5 the long tail of 8,000 unlikely tokens gets enough probability to be
+sampled, and the text breaks down within a sentence, including tokens glued
+into non-words ("ofarth", "Minipping"). Top-p 0.9 only partly rescues it.
+The nucleus is computed *after* the temperature, so at T = 1.5 it is
+already much wider than at T = 1. This is also the order Hugging Face uses.
+
+### KV cache
+
+Without a cache, generating token t reruns the model on all t tokens of the
+context. With a causal mask, the keys and values of positions 0..t−1 do not
+depend on anything after them, so they are the same at every step;
+recomputing them is wasted work. `KVCache` stores them:
+
+- One pair of buffers of shape (n_layers, B, K, max_len, d) is allocated
+  up front. A forward pass over T new tokens writes their keys and values at
+  positions `pos..pos+T−1` and attends over `0..pos+T−1`.
+- **Keys are stored after RoPE.** A key is rotated by the position it was
+  computed at, and that never changes, so it is rotated once. The queries of
+  new tokens use the RoPE rows starting at `pos`, not at 0.
+- **The cache holds the 2 KV heads, before `repeat_kv`.** GQA makes the
+  cache 3× smaller than 6-head attention would.
+- **The mask is offset.** Query i is at absolute position `pos + i` and
+  may see keys `0..pos+i`, which is `triu(pos + 1)` on a (T, S) mask. A
+  single new token (T = 1) sees every cached key, so the mask is skipped
+  in that case.
+- **The prompt is one forward pass** (prefill). After that, each step feeds
+  one token.
+- **When the 512-token context is full**, the newest 256 tokens are kept
+  and the cache is refilled from them in one pass. Cached keys cannot simply
+  be shifted left, because their rotation encodes their old absolute
+  position.
+
+Cache size, float32:
+
+| Model | Per token | Full context, batch 1 | Same model with full multi-head attention |
+|---|---|---|---|
+| This model (8 layers, 2 KV heads × 64) | 2·8·2·64·4 B = 8 KB | 4 MB at 512 tokens | 12 MB |
+| SmolLM2-135M (30 layers, 3 KV heads × 64) | 45 KB | 94 MB at 2,048 tokens | 283 MB |
+
+**Correctness.** The cached model is a different code path, so the tests
+compare it with the uncached one:
+
+- feeding a sequence in chunks (all at once, one by one, a prompt and then
+  single tokens, uneven chunks) gives the same logits as one full forward
+  pass, within 1e-5, for multi-head, grouped-query and multi-query attention
+  at batch size 2;
+- greedy and seeded top-k/top-p generation give exactly the same tokens with
+  and without the cache, as long as the context fits.
+
+On the trained model, 511 greedy tokens are identical in both modes on CPU
+and GPU.
+
+### Speed
+
+`python -m scripts.bench_generate`, float32, RTX 4050 laptop GPU and a
+12-thread laptop CPU. A decoding step at context length S means: without
+the cache, run the model on all S tokens and keep the last logits; with
+it, run one token against S − 1 cached positions.
+
+![Time per decoding step against context length, with and without the KV cache, on CPU at batch 1 and on the GPU at batch 1 and 32](docs/kv_cache_latency.png)
+
+| Time per step | S = 16 | S = 128 | S = 512 | Speed-up at 512 |
+|---|---|---|---|---|
+| CPU, batch 1, no cache | 11.4 ms | 26.7 ms | 89.7 ms | |
+| CPU, batch 1, KV cache | 9.1 ms | 9.5 ms | 9.6 ms | **9.4×** |
+| GPU, batch 1, no cache | 12.6 ms | 18.8 ms | 13.4 ms | |
+| GPU, batch 1, KV cache | 19.9 ms | 17.2 ms | 12.9 ms | 1.0× |
+| GPU, batch 32, no cache | 14.9 ms | 37.2 ms | 238.9 ms | |
+| GPU, batch 32, KV cache | 13.5 ms | 15.8 ms | 12.3 ms | **19.4×** |
+
+End to end, `generate()` for 511 tokens, median of 3 runs:
+
+| | no cache | KV cache |
+|---|---|---|
+| CPU | 18 tokens/s | 94 tokens/s (5.2×) |
+| GPU | 72 tokens/s | 71 tokens/s |
+
+How to read this:
+
+- **On the CPU the cache does what the theory says.** Without it, a step
+  costs O(S) for the linear layers and O(S²) for attention, so it grows
+  from 11 to 90 ms. With it, a step is one token through the linear layers
+  plus one attention row over S keys, and it stays at 9–10 ms. End to end
+  the gain is 5.2×, less than 9.4×, because the average context over 511
+  generated tokens is about 256, where the per-step gain is about 4.7×.
+- **On the GPU at batch 1 the cache makes no difference.** A step launches
+  about 400 small CUDA kernels (8 layers × projections, RoPE, norms,
+  softmax, …), and the profiler shows the GPU busy for only about 1 ms of
+  it. The rest is Python and kernel-launch overhead, which is the same
+  whether the kernels process 1 token or 512. These numbers also move from
+  run to run (between 7 and 20 ms per step over three runs) with the
+  laptop's CPU clock, so the batch-1 GPU rows show only that the two
+  modes are equal.
+- **On the GPU at batch 32 the arithmetic shows up.** Without the cache,
+  step 512 recomputes 32 × 512 = 16,384 positions and takes 239 ms. With
+  it, the step stays at the ~12 ms launch floor, which is 32 tokens per step,
+  or about 2,600 tokens/s, against 134 tokens/s without the cache.
+
+The batch-1 GPU path could only get faster by cutting launch overhead:
+CUDA graphs, which need a static-shape cache (attend over the whole buffer
+and mask the unused part), or `torch.compile` to fuse kernels. Both would
+hide the step-by-step code this project is written to show, so they are
+left out.
 
 ## Usage
 
@@ -562,6 +719,10 @@ python -m scripts.train --max-steps 8000 --resume             # continue runs/ti
 python -m scripts.plot_loss --resumed-at 440                  # -> docs/loss_curve.png
 python -m scripts.sample --out docs/samples.md                # fixed prompt set
 python -m scripts.sample --prompt "Once upon a time" --n 3 --temperature 1.0
+python -m scripts.sample --prompt "Once upon a time" --top-k 0 --top-p 0.9
+
+# step 6: KV cache vs. no cache -> docs/bench_generate.json, docs/kv_cache_latency.png
+python -m scripts.bench_generate
 ```
 
 For the GPU, install a CUDA build of PyTorch, e.g.
@@ -599,6 +760,7 @@ logits = model(torch.tensor([ids]))       # (1, T, 8192)
 - Press, Wolf. *Using the Output Embedding to Improve Language Models*, 2017.
 - Loshchilov, Hutter. *Decoupled Weight Decay Regularization*, 2019 (AdamW).
 - Allal et al. *SmolLM2: When Smol Goes Big*, 2025.
+- Holtzman et al. *The Curious Case of Neural Text Degeneration*, 2020 (top-p / nucleus sampling).
 - Ainslie et al. *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*, 2023.
 
 ## License
