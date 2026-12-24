@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from llm.config import ModelConfig
-from llm.model import CausalSelfAttention, RMSNorm, apply_rope, repeat_kv, rope_cache
+from llm.model import Block, CausalSelfAttention, RMSNorm, SwiGLU, apply_rope, repeat_kv, rope_cache
 
 torch.manual_seed(0)
 
@@ -124,3 +124,23 @@ def test_gqa_shrinks_kv_projections():
     assert mha.wk.weight.shape == (384, 384)
     assert gqa.wk.weight.shape == (128, 384)
     assert sum(p.numel() for p in gqa.parameters()) == ModelConfig().param_count()["attention"]
+
+
+def test_swiglu_matches_formula():
+    ffn = SwiGLU(SMALL)
+    x = torch.randn(2, 5, SMALL.d_model)
+    g, u = x @ ffn.w_gate.weight.T, x @ ffn.w_up.weight.T
+    expected = (g * torch.sigmoid(g) * u) @ ffn.w_down.weight.T
+    torch.testing.assert_close(ffn(x), expected)
+    assert sum(p.numel() for p in SwiGLU(ModelConfig()).parameters()) == ModelConfig().param_count()["ffn"]
+
+
+def test_block_is_identity_when_sublayer_outputs_are_zeroed():
+    """With W_o = W_down = 0 only the residual path is left."""
+    block = Block(SMALL)
+    with torch.no_grad():
+        block.attn.wo.weight.zero_()
+        block.ffn.w_down.weight.zero_()
+    x, cos, sin = _attn_inputs(SMALL)
+    torch.testing.assert_close(block(x, cos, sin), x)
+    assert sum(p.numel() for p in Block(ModelConfig()).parameters()) == ModelConfig().param_count()["block"]
