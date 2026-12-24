@@ -1,0 +1,187 @@
+{
+  "torch": "2.16.0+cu132",
+  "cpu": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+  "cpu_threads": 12,
+  "gpu_before": "NVIDIA GeForce RTX 4050 Laptop GPU, 2130 MHz, 0x0000000000000024",
+  "dtype": "float32",
+  "latency": [
+    {
+      "device": "cpu",
+      "batch": 1,
+      "label": "CPU, batch 1",
+      "rows": [
+        {
+          "context": 16,
+          "no_cache_ms": 11.437550070695579,
+          "cache_ms": 9.109599981456995
+        },
+        {
+          "context": 32,
+          "no_cache_ms": 13.66950012743473,
+          "cache_ms": 9.242499945685267
+        },
+        {
+          "context": 64,
+          "no_cache_ms": 18.675100058317184,
+          "cache_ms": 9.291100082919002
+        },
+        {
+          "context": 128,
+          "no_cache_ms": 26.740350062027574,
+          "cache_ms": 9.505899855867028
+        },
+        {
+          "context": 256,
+          "no_cache_ms": 45.5163000151515,
+          "cache_ms": 9.779399959370494
+        },
+        {
+          "context": 384,
+          "no_cache_ms": 65.3665498830378,
+          "cache_ms": 9.638700168579817
+        },
+        {
+          "context": 512,
+          "no_cache_ms": 89.70639994367957,
+          "cache_ms": 9.556800127029419
+        }
+      ]
+    },
+    {
+      "device": "cuda",
+      "batch": 1,
+      "label": "GPU, batch 1",
+      "rows": [
+        {
+          "context": 16,
+          "no_cache_ms": 12.593700084835291,
+          "cache_ms": 19.920499995350838
+        },
+        {
+          "context": 32,
+          "no_cache_ms": 19.320050021633506,
+          "cache_ms": 13.925799867138267
+        },
+        {
+          "context": 64,
+          "no_cache_ms": 15.720200026407838,
+          "cache_ms": 17.75110000744462
+        },
+        {
+          "context": 128,
+          "no_cache_ms": 18.791799899190664,
+          "cache_ms": 17.15369988232851
+        },
+        {
+          "context": 256,
+          "no_cache_ms": 12.130300048738718,
+          "cache_ms": 10.908200172707438
+        },
+        {
+          "context": 384,
+          "no_cache_ms": 9.904750040732324,
+          "cache_ms": 13.714200118556619
+        },
+        {
+          "context": 512,
+          "no_cache_ms": 13.443300034850836,
+          "cache_ms": 12.88720010779798
+        }
+      ]
+    },
+    {
+      "device": "cuda",
+      "batch": 32,
+      "label": "GPU, batch 32",
+      "rows": [
+        {
+          "context": 16,
+          "no_cache_ms": 14.944100053980947,
+          "cache_ms": 13.488699914887547
+        },
+        {
+          "context": 32,
+          "no_cache_ms": 19.05459992121905,
+          "cache_ms": 12.954500038176775
+        },
+        {
+          "context": 64,
+          "no_cache_ms": 19.639499951153994,
+          "cache_ms": 11.567299952730536
+        },
+        {
+          "context": 128,
+          "no_cache_ms": 37.16820012778044,
+          "cache_ms": 15.78315009828657
+        },
+        {
+          "context": 256,
+          "no_cache_ms": 91.96540014818311,
+          "cache_ms": 12.578550027683377
+        },
+        {
+          "context": 384,
+          "no_cache_ms": 160.8004500158131,
+          "cache_ms": 11.015999945811927
+        },
+        {
+          "context": 512,
+          "no_cache_ms": 238.88175003230572,
+          "cache_ms": 12.314700055867434
+        }
+      ]
+    }
+  ],
+  "generate": {
+    "cpu": {
+      "no_cache": {
+        "tokens": 511,
+        "tok_s": 18.21165003738908,
+        "tok_s_runs": [
+          21.609636987865134,
+          18.21165003738908,
+          17.08558566741638
+        ]
+      },
+      "cache": {
+        "tokens": 511,
+        "tok_s": 94.14080523933502,
+        "tok_s_runs": [
+          102.61953534161437,
+          94.14080523933502,
+          92.8818495060093
+        ]
+      },
+      "identical": true,
+      "speedup": 5.169262809578541
+    },
+    "cuda": {
+      "no_cache": {
+        "tokens": 511,
+        "tok_s": 72.20337602692638,
+        "tok_s_runs": [
+          65.405588887555,
+          78.97869756074833,
+          72.20337602692638
+        ]
+      },
+      "cache": {
+        "tokens": 511,
+        "tok_s": 71.26183129353674,
+        "tok_s_runs": [
+          71.9571669279225,
+          71.26183129353674,
+          65.26522850034695
+        ]
+      },
+      "identical": true,
+      "speedup": 0.9869598239694705
+    }
+  },
+  "cache_size": {
+    "bytes_per_token": 8192,
+    "bytes_full_context_b1": 4194304,
+    "mha_bytes_full_context_b1": 12582912
+  },
+  "gpu_after": "NVIDIA GeForce RTX 4050 Laptop GPU, 1245 MHz, 0x0000000000000001"
+}
