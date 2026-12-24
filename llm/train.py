@@ -158,7 +158,7 @@ def train(
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         scaler.load_state_dict(ckpt["scaler"])
-        gen.set_state(ckpt["rng"])
+        gen.set_state(ckpt["rng"].cpu())  # map_location moved it to the GPU; the sampler runs on the CPU
         step, best_val = ckpt["step"], ckpt["best_val"]
         log(f"resumed from {ckpt_path} at step {step}")
 

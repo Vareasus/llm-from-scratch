@@ -132,3 +132,15 @@ def test_evaluate_is_deterministic(tmp_path):
     b = evaluate(model, va, 3, 4, torch.device("cpu"), "fp32")
     assert a == b
     assert model.training
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_resume_on_gpu(tmp_path):
+    """torch.load(map_location='cuda') moves the saved CPU RNG state to the GPU; resume must still work."""
+    tr, _ = cyclic_data(tmp_path)
+    cfg = quick_cfg(max_steps=20, ckpt_interval=10)
+    train(MODEL, cfg, tr, None, tmp_path / "g", device="cuda", log=lambda s: None)
+    lines = []
+    train(MODEL, quick_cfg(max_steps=30, ckpt_interval=10), tr, None, tmp_path / "g", device="cuda", resume=True, log=lines.append)
+    assert lines[0].startswith("resumed from") and "step 20" in lines[0]
+    assert any(l.startswith("step     30/30") for l in lines)
