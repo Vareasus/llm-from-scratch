@@ -13,8 +13,10 @@ The design follows GPT-2 / GPT-4 style tokenizers:
 
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 
 import regex
 
@@ -194,3 +196,28 @@ class BPETokenizer:
         # an emoji), so a slice of ids is not always valid UTF-8. "replace"
         # inserts U+FFFD there instead of raising mid-generation.
         return self.decode_bytes(ids).decode("utf-8", errors="replace")
+
+    # ------------------------------------------------------------------ persistence
+    def save(self, path: str | Path) -> None:
+        """Save as JSON. Merges are stored in rank order; the vocab is rebuilt on load."""
+        ordered = sorted(self.merges.items(), key=lambda kv: kv[1])
+        data = {
+            "version": 1,
+            "pattern": self.pattern,
+            "merges": [[a, b] for (a, b), _ in ordered],
+            "special_tokens": self.special_tokens,
+        }
+        Path(path).write_text(json.dumps(data), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "BPETokenizer":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if data.get("version") != 1:
+            raise ValueError(f"unsupported tokenizer file version: {data.get('version')}")
+        tok = cls(pattern=data["pattern"])
+        for rank, (a, b) in enumerate(data["merges"]):
+            new_id = 256 + rank
+            tok.merges[(a, b)] = new_id
+            tok.vocab[new_id] = tok.vocab[a] + tok.vocab[b]
+        tok.special_tokens = {t: int(i) for t, i in data["special_tokens"].items()}
+        return tok

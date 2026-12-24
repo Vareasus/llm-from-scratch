@@ -117,3 +117,14 @@ def test_decode_partial_utf8_does_not_raise(trained):
     ids = trained.encode("🐶")
     assert len(ids) > 1  # emoji was not in the corpus, so it stays as raw bytes
     assert "\ufffd" in trained.decode(ids[:1])
+
+
+def test_save_load_roundtrip(trained, tmp_path):
+    path = tmp_path / "tok.json"
+    trained.save(path)
+    loaded = BPETokenizer.load(path)
+    assert loaded.merges == trained.merges
+    assert loaded.vocab == trained.vocab
+    assert loaded.special_tokens == trained.special_tokens
+    text = "Lily and the dog 🐶<|endoftext|>"
+    assert loaded.encode(text) == trained.encode(text)
