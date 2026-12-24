@@ -14,7 +14,7 @@ behind it.
 | Step | Component | Status |
 |---|---|---|
 | 1 | Byte-level BPE tokenizer (training, encoding, special tokens) | done |
-| 2 | Model: embeddings, RMSNorm, RoPE, causal GQA attention, SwiGLU | planned |
+| 2 | Model: embeddings, RMSNorm, RoPE, causal GQA attention, SwiGLU | done |
 | 3 | Training loop: AdamW, warmup + cosine, grad clipping, mixed precision, grad accumulation | planned |
 | 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | planned |
 | 5 | Train a ~15.7M model on TinyStories | planned |
@@ -55,8 +55,9 @@ With d = 384, H = 6 query heads, K = 2 KV heads, d_k = 64, f = 1024, V = 8192:
 
 GQA cuts the K/V projections from 2·d·d = 294,912 to 98,304 parameters per
 layer, and shrinks the KV cache by the same factor of 3. Tying the embeddings
-saves another 3.1M parameters (20% of the model). The count will be asserted
-against `sum(p.numel())` once the model exists.
+saves another 3.1M parameters (20% of the model). `ModelConfig.param_count()`
+implements this table, and a test asserts it equals `sum(p.numel())` of the
+real model, per sublayer and in total.
 
 ## Step 1: the tokenizer
 
@@ -135,6 +136,103 @@ the remaining bytes arrive, instead of crashing.
 of `[left_id, right_id]` in rank order, and the special tokens. The vocabulary
 is rebuilt from the merges on load, so it cannot get out of sync with them.
 
+## Step 2: the model
+
+Code: [`llm/model.py`](llm/model.py), [`llm/config.py`](llm/config.py), tests: [`tests/test_model.py`](tests/test_model.py).
+
+The only `torch.nn` building blocks used are `nn.Linear`, `nn.Embedding` and
+`nn.Parameter`. Attention, normalization, positional encoding and the
+feed-forward network are written out with tensor ops.
+
+### Forward pass
+
+```
+idx (B, T) token ids
+  └─ tok_emb                                  (B, T, D)    no position embedding
+  └─ 8 × Block:
+        h = x + Attention(RMSNorm(x))         pre-norm, residual
+        x = h + SwiGLU(RMSNorm(h))
+  └─ RMSNorm                                  (B, T, D)
+  └─ lm_head (= tok_embᵀ, tied)               (B, T, V)    next-token logits
+```
+
+### Attention, shape by shape
+
+With H = 6 query heads, K = 2 KV heads, d = d_k = 64:
+
+| Step | Operation | Shape |
+|---|---|---|
+| project | `q = W_q x`, `k = W_k x`, `v = W_v x` | (B,T,384), (B,T,128), (B,T,128) |
+| split heads | view + transpose | q (B,6,T,64), k, v (B,2,T,64) |
+| RoPE | rotate q and k by position (v is not rotated) | unchanged |
+| GQA | `repeat_interleave` k, v: query heads 0-2 read KV head 0, 3-5 read KV head 1 | k, v (B,6,T,64) |
+| scores | `q kᵀ / √d_k` | (B,6,T,T) |
+| causal mask | `-inf` where key position > query position | (B,6,T,T) |
+| softmax | over keys, in float32 | (B,6,T,T), rows sum to 1 |
+| mix values | `probs @ v` | (B,6,T,64) |
+| merge heads | transpose + reshape (concatenation) | (B,T,384) |
+| output | `W_o` | (B,T,384) |
+
+**Why divide by √d_k.** If the entries of q and k are independent with unit
+variance, q·k is a sum of d_k such products and has variance d_k. Dividing by
+√d_k brings the logits back to unit variance. Without it, at d_k = 64 the
+logits have standard deviation 8, the softmax becomes nearly one-hot, and its
+gradient is close to zero almost everywhere. (Step 7 measures this.)
+
+**Causal mask.** Setting the logits above the diagonal to `-inf` makes their
+softmax weight exactly 0, so position t only sees positions 0..t. This is what
+lets one forward pass train all T next-token predictions at once. A test
+changes future tokens and checks that earlier outputs do not move.
+
+**GQA.** K/V heads are shared by groups of query heads. This cuts W_k and W_v
+from 384×384 to 128×384 each and makes the KV cache 3× smaller during
+generation. With K = H it is standard multi-head attention, with K = 1 it is
+multi-query attention; the test suite checks every K in {1, 2, 3, 6} against
+`F.scaled_dot_product_attention` as a reference.
+
+### RoPE
+
+Rotary embeddings encode position by rotating each pair of dimensions
+(x_i, x_{i+d/2}) of q and k by the angle m·θ^(−2i/d) at position m (θ = 10,000).
+Because rotations compose, the score ⟨R_m q, R_n k⟩ = ⟨q, R_{n−m} k⟩ depends only
+on the relative offset n − m. There are no learned position parameters, and
+nothing is added to the residual stream.
+
+The pairing is the "half split" one used by Hugging Face Llama checkpoints
+(dimension i pairs with i + d/2), not adjacent pairs (2i, 2i+1). Both are the
+same math, but matching the checkpoint layout means SmolLM2 weights (step 4)
+load without permuting W_q and W_k. Tests check RoPE against an explicit
+complex-number rotation, norm preservation, and the relative-position property.
+
+### RMSNorm
+
+`y = x / sqrt(mean(x²) + ε) · g`. No mean subtraction and no bias, only a
+learned per-channel gain. It is cheaper than LayerNorm and works as well in
+practice. The statistic is computed in float32 even when activations are bf16.
+
+### SwiGLU
+
+`FFN(x) = W_down(silu(W_gate x) ⊙ W_up x)`. The gate multiplies each hidden
+unit, which consistently beats a plain GELU MLP at equal parameter count.
+Three matrices instead of two, so the hidden size is 1024 ≈ 8/3 · 384 instead
+of 4 · 384.
+
+### Pre-norm and residuals
+
+Each sublayer reads a normalized copy of the residual stream and adds its
+output back. The residual stream itself is never normalized until the final
+RMSNorm, so there is an identity path from the embeddings to the logits for
+gradients to flow through.
+
+### Initialization
+
+All weights start at N(0, 0.02). The two matrices that write into the
+residual stream in each block, W_o and W_down, use std 0.02/√(2·n_layers):
+16 such additions would otherwise grow the residual variance with depth. A
+test checks that the loss at initialization is ln(8192) ≈ 9.01 (the
+uniform-prediction loss), and another overfits one sequence to near zero
+loss as a sanity check that the whole graph trains.
+
 ## Usage
 
 ```bash
@@ -157,12 +255,27 @@ ids = tok.encode("Once upon a time, there was a little dog.<|endoftext|>")
 print(ids, tok.decode(ids))
 ```
 
+```python
+import torch
+from llm.config import ModelConfig
+from llm.model import Transformer
+
+model = Transformer(ModelConfig())
+print(model.num_params())                 # 15735168
+logits = model(torch.tensor([ids]))       # (1, T, 8192)
+```
+
 ## References
 
 - Sennrich, Haddow, Birch. *Neural Machine Translation of Rare Words with Subword Units*, 2016 (BPE for NLP).
 - Radford et al. *Language Models are Unsupervised Multitask Learners*, 2019 (GPT-2, byte-level BPE).
 - Eldan, Li. *TinyStories: How Small Can Language Models Be and Still Speak Coherent English?*, 2023.
 - Touvron et al. *LLaMA: Open and Efficient Foundation Language Models*, 2023.
+- Vaswani et al. *Attention Is All You Need*, 2017.
+- Su et al. *RoFormer: Enhanced Transformer with Rotary Position Embedding*, 2021.
+- Zhang, Sennrich. *Root Mean Square Layer Normalization*, 2019.
+- Shazeer. *GLU Variants Improve Transformer*, 2020.
+- Press, Wolf. *Using the Output Embedding to Improve Language Models*, 2017.
 - Ainslie et al. *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*, 2023.
 
 ## License
