@@ -34,7 +34,8 @@ def main() -> None:
     p.add_argument("--n", type=int, default=1, help="samples per prompt")
     p.add_argument("--max-new-tokens", type=int, default=400)
     p.add_argument("--temperature", type=float, default=0.8)
-    p.add_argument("--top-k", type=int, default=50)
+    p.add_argument("--top-k", type=int, default=50, help="0 disables top-k")
+    p.add_argument("--top-p", type=float, default=None, help="nucleus sampling, e.g. 0.9")
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out", help="also write the samples to this Markdown file")
@@ -49,14 +50,15 @@ def main() -> None:
     prompts = args.prompt or DEFAULT_PROMPTS
     md = [
         f"# Samples from `{args.ckpt}` (step {step})\n",
-        f"temperature {args.temperature}, top-k {args.top_k}, seed {args.seed}, "
+        f"temperature {args.temperature}, top-k {args.top_k or 'off'}, top-p {args.top_p or 'off'}, seed {args.seed}, "
         f"at most {args.max_new_tokens} new tokens. **Bold** text is the prompt.\n",
     ]
     for prompt in prompts:
         for i in range(args.n):
             t0 = time.perf_counter()
             new = generate(model, [eot] + tok.encode_ordinary(prompt), args.max_new_tokens,
-                           args.temperature, args.top_k, stop_id=eot, generator=gen)
+                           args.temperature, args.top_k or None, stop_id=eot, generator=gen,
+                           top_p=args.top_p)
             dt = time.perf_counter() - t0
             ended = bool(new) and new[-1] == eot
             text = tok.decode(new[:-1] if ended else new)

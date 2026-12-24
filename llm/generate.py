@@ -14,10 +14,17 @@ from .model import Transformer
 
 
 def sample_next(logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None,
-                generator: torch.Generator | None = None) -> torch.Tensor:
-    """Pick one token per row from (B, V) logits. temperature 0 means greedy (argmax)."""
+                generator: torch.Generator | None = None, top_p: float | None = None) -> torch.Tensor:
+    """Pick one token per row from (B, V) logits.
+
+    temperature 0 means greedy (argmax). Otherwise the logits are divided by
+    the temperature, cut to the top_k largest and then to the top_p nucleus,
+    and a token is drawn from the softmax of what is left.
+    """
     if top_k is not None and top_k < 1:
         raise ValueError("top_k must be at least 1")
+    if top_p is not None and not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
     if temperature < 0:
         raise ValueError("temperature must be >= 0")
     if temperature == 0:
@@ -27,14 +34,33 @@ def sample_next(logits: torch.Tensor, temperature: float = 1.0, top_k: int | Non
         # Keep the k largest logits; everything below the k-th becomes -inf and gets probability 0.
         kth = torch.topk(logits, top_k, dim=-1).values[:, -1:]
         logits = logits.masked_fill(logits < kth, float("-inf"))
+    if top_p is not None and top_p < 1:
+        logits = top_p_filter(logits, top_p)
     probs = torch.softmax(logits, dim=-1)
     return torch.multinomial(probs, 1, generator=generator).squeeze(-1)
+
+
+def top_p_filter(logits: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Nucleus filtering (Holtzman et al., 2020): keep the smallest set of most
+    likely tokens whose probabilities sum to at least top_p; set the rest to -inf.
+
+    Unlike top-k, the number of candidates adapts to the model's confidence:
+    one or two tokens after "Once upon a", hundreds at the start of a sentence.
+    """
+    sorted_logits, order = torch.sort(logits, dim=-1, descending=True)
+    probs = torch.softmax(sorted_logits, dim=-1)
+    # Probability mass of all tokens strictly before each one. A token is
+    # dropped once that mass already reaches top_p; the most likely token,
+    # with 0 before it, always stays.
+    mass_before = probs.cumsum(dim=-1) - probs
+    sorted_logits = sorted_logits.masked_fill(mass_before >= top_p, float("-inf"))
+    return torch.full_like(logits, float("-inf")).scatter(-1, order, sorted_logits)
 
 
 @torch.no_grad()
 def generate(model: Transformer, ids: list[int], max_new_tokens: int, temperature: float = 1.0,
              top_k: int | None = None, stop_id: int | None = None,
-             generator: torch.Generator | None = None) -> list[int]:
+             generator: torch.Generator | None = None, top_p: float | None = None) -> list[int]:
     """Extend `ids` by up to `max_new_tokens` tokens; stop early after emitting `stop_id`.
 
     Returns only the new tokens (the stop token included, if it was produced).
@@ -46,7 +72,7 @@ def generate(model: Transformer, ids: list[int], max_new_tokens: int, temperatur
     out: list[int] = []
     for _ in range(max_new_tokens):
         logits = model(ctx[:, -model.cfg.max_seq_len:])[:, -1, :]  # only the last position predicts the next token
-        nxt = sample_next(logits, temperature, top_k, generator)
+        nxt = sample_next(logits, temperature, top_k, generator, top_p)
         out.append(int(nxt))
         if stop_id is not None and out[-1] == stop_id:
             break
