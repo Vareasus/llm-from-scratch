@@ -167,3 +167,54 @@ class Block(nn.Module):
         x = x + self.attn(self.attn_norm(x), cos, sin)
         x = x + self.ffn(self.ffn_norm(x))
         return x
+
+
+class Transformer(nn.Module):
+    """Token ids (B, T) -> next-token logits (B, T, V)."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layers))
+        self.norm = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        if cfg.tie_embeddings:
+            # Weight tying (Press & Wolf, 2017): the output layer scores token v
+            # by the dot product of the final hidden state with v's input
+            # embedding. One V x D matrix serves both ends of the network.
+            self.lm_head.weight = self.tok_emb.weight
+
+        cos, sin = rope_cache(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """GPT-2 style init: N(0, 0.02), with the two projections that write
+        into the residual stream (W_o, W_down) scaled by 1/sqrt(2 * n_layers).
+        Each block adds two such terms to the residual, so without the scaling
+        the variance of the residual stream grows with depth at init.
+        """
+        for module in self.modules():
+            if isinstance(module, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            elif isinstance(module, RMSNorm):
+                nn.init.ones_(module.weight)
+        for block in self.blocks:
+            std = 0.02 / math.sqrt(2 * self.cfg.n_layers)
+            nn.init.normal_(block.attn.wo.weight, mean=0.0, std=std)
+            nn.init.normal_(block.ffn.w_down.weight, mean=0.0, std=std)
+
+    def num_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())  # parameters() counts a tied weight once
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        B, T = idx.shape
+        if T > self.cfg.max_seq_len:
+            raise ValueError(f"sequence length {T} exceeds max_seq_len {self.cfg.max_seq_len}")
+        cos, sin = self.rope_cos[:T], self.rope_sin[:T]
+        x = self.tok_emb(idx)  # (B, T, D); no position embedding, RoPE handles position
+        for block in self.blocks:
+            x = block(x, cos, sin)
+        return self.lm_head(self.norm(x))  # (B, T, V)
