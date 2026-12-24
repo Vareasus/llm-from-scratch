@@ -1,9 +1,11 @@
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from llm.config import ModelConfig
-from llm.model import Block, CausalSelfAttention, RMSNorm, SwiGLU, apply_rope, repeat_kv, rope_cache
+from llm.model import Block, CausalSelfAttention, RMSNorm, SwiGLU, Transformer, apply_rope, repeat_kv, rope_cache
 
 torch.manual_seed(0)
 
@@ -144,3 +146,60 @@ def test_block_is_identity_when_sublayer_outputs_are_zeroed():
     x, cos, sin = _attn_inputs(SMALL)
     torch.testing.assert_close(block(x, cos, sin), x)
     assert sum(p.numel() for p in Block(ModelConfig()).parameters()) == ModelConfig().param_count()["block"]
+
+
+def test_full_model_parameter_count_matches_hand_derivation():
+    model = Transformer(ModelConfig())
+    assert model.num_params() == ModelConfig().param_count()["total"] == 15_735_168
+
+
+def test_embeddings_are_tied():
+    model = Transformer(SMALL)
+    assert model.lm_head.weight is model.tok_emb.weight
+    untied = Transformer(ModelConfig(**{**SMALL.__dict__, "tie_embeddings": False}))
+    assert untied.num_params() == model.num_params() + SMALL.vocab_size * SMALL.d_model
+    assert untied.num_params() == untied.cfg.param_count()["total"]
+
+
+def test_model_is_causal():
+    model = Transformer(SMALL).eval()
+    idx = torch.randint(0, SMALL.vocab_size, (2, 12))
+    idx2 = idx.clone()
+    idx2[:, 8:] = (idx2[:, 8:] + 1) % SMALL.vocab_size
+    torch.testing.assert_close(model(idx)[:, :8], model(idx2)[:, :8])
+
+
+def test_initial_loss_is_close_to_uniform():
+    """At init the logits are near zero, so cross-entropy is about ln(V)."""
+    model = Transformer(ModelConfig())
+    idx = torch.randint(0, 8192, (2, 64))
+    logits = model(idx)
+    loss = F.cross_entropy(logits[:, :-1].reshape(-1, 8192), idx[:, 1:].reshape(-1))
+    assert abs(loss.item() - math.log(8192)) < 0.1
+
+
+def test_every_parameter_gets_a_gradient():
+    model = Transformer(SMALL)
+    idx = torch.randint(0, SMALL.vocab_size, (2, 12))
+    model(idx).sum().backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None and p.grad.abs().sum() > 0, name
+
+
+def test_model_can_memorize_one_sequence():
+    torch.manual_seed(0)
+    model = Transformer(SMALL)
+    idx = torch.randint(0, SMALL.vocab_size, (1, 24))
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    for _ in range(150):
+        logits = model(idx[:, :-1])
+        loss = F.cross_entropy(logits.reshape(-1, SMALL.vocab_size), idx[:, 1:].reshape(-1))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert loss.item() < 0.05
+
+
+def test_sequence_longer_than_max_is_rejected():
+    with pytest.raises(ValueError):
+        Transformer(SMALL)(torch.zeros(1, SMALL.max_seq_len + 1, dtype=torch.long))
