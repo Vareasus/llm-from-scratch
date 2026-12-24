@@ -17,7 +17,7 @@ behind it.
 | 2 | Model: embeddings, RMSNorm, RoPE, causal GQA attention, SwiGLU | done |
 | 3 | Training loop: AdamW, warmup + cosine, grad clipping, mixed precision, grad accumulation | done |
 | 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | done |
-| 5 | Train a ~15.7M model on TinyStories | planned |
+| 5 | Train a ~15.7M model on TinyStories: val loss 1.250 (perplexity 3.49) after 8,000 steps | done |
 | 6 | Inference: KV cache, temperature / top-k / top-p sampling, speed benchmark | planned |
 | 7 | Ablations (√d_k scaling, RoPE, residuals), attention maps, memory accounting | planned |
 
@@ -338,6 +338,198 @@ small random `LlamaForCausalLM`, loads its weights into our model and
 compares logits (tolerance 1e-5). CI installs `transformers` for that test
 only; the model code itself does not depend on it.
 
+## Step 5: training on TinyStories
+
+Code: [`scripts/prepare_data.py`](scripts/prepare_data.py), [`scripts/train.py`](scripts/train.py),
+[`scripts/plot_loss.py`](scripts/plot_loss.py), [`llm/generate.py`](llm/generate.py), [`scripts/sample.py`](scripts/sample.py),
+tests: [`tests/test_generate.py`](tests/test_generate.py).
+
+The 15.7M model from step 2, trained with the loop from step 3 for 8,000
+steps on one laptop GPU (RTX 4050, 6 GB). One run, no hyperparameter search.
+
+### Data
+
+[TinyStories V2](https://huggingface.co/datasets/roneneldan/TinyStories)
+(GPT-4 generated subset): short stories with a small, child-level vocabulary,
+which is what makes a model this small produce fluent text.
+
+| | train | valid |
+|---|---|---|
+| Raw text | 2.23 GB | 22.5 MB |
+| Stories | 2,717,495 | 27,630 |
+| Tokens (with one `<\|endoftext\|>` per story) | 525,943,335 | 5,311,143 |
+
+The tokenizer is the 8,192-entry byte-level BPE from step 1, trained in 42 s
+on the first 100 MB of the train split. It compresses the validation split to
+4.2 bytes per token, so a 512-token window holds about 2 KB of text. An average
+story is about 820 bytes (190 tokens), so a window usually spans two or three
+stories. `prepare_data.py` reads the file in bytes and splits on
+the `<|endoftext|>` bytes, so a story is never cut in half at a block
+boundary; the valid file starts mid-story (a quirk of the dataset), and that
+fragment is kept.
+
+### Settings
+
+| | |
+|---|---|
+| Model | 15,735,168 parameters: d_model 384, 8 layers, 6 query / 2 KV heads, SwiGLU 1024, context 512 |
+| Batch | 8 sequences × 16 accumulation steps × 512 tokens = 65,536 tokens per step |
+| Steps | 8,000 → 524M tokens, 0.997 epochs (each token seen about once) |
+| LR | warmup 500 steps to 1e-3, cosine to 1e-4 |
+| AdamW | β = (0.9, 0.95), weight decay 0.1, gradient clip 1.0 |
+| Precision | bf16 autocast, float32 weights and optimizer state, TF32 matmuls |
+| Evaluation | every 250 steps on 50 fixed validation batches (205k tokens) |
+| Command | `python -m scripts.train --max-steps 8000` |
+
+8,000 steps rather than the default 10,000 keep training just under one
+epoch. Windows are sampled at random, so some text is seen twice and some not
+at all, but the model never trains on the same data many times, and the
+validation loss measures generalization rather than memorization.
+
+### Loss curve
+
+![Train and validation loss on a log scale, falling from 9 to 1.25 over 8,000 steps, and the learning-rate schedule](docs/loss_curve.png)
+
+`python -m scripts.plot_loss --resumed-at 440` draws this from
+`runs/tinystories-15m/log.jsonl`.
+
+| Step | Tokens | Val loss | Val perplexity |
+|---|---|---|---|
+| 0 | 0 | 9.09 (expected at init) | 8,850 |
+| 250 | 16M | 2.693 | 14.8 |
+| 500 | 33M | 2.014 | 7.49 |
+| 1,000 | 66M | 1.666 | 5.29 |
+| 2,000 | 131M | 1.496 | 4.46 |
+| 4,000 | 262M | 1.359 | 3.89 |
+| 6,000 | 393M | 1.287 | 3.62 |
+| 8,000 | 524M | **1.250** | **3.49** |
+
+What the curve shows:
+
+- **Most of the learning happens early.** Loss falls from 9.0 to 2.0 in the
+  first 500 steps (6% of training) and then slowly. Validation loss dropped
+  by 1.09 between steps 250 and 1,250 but only 0.013 over the last 1,000
+  steps, where the LR is near its floor. Val loss went under 2.0 at step 750,
+  under 1.5 at step 2,000 and under 1.3 at step 5,750.
+- **No overfitting.** Averaged over the last 250 steps, train loss is 1.239
+  and val loss 1.250. With less than one epoch, the train loss is measured
+  on text the model has not seen yet either, so the two curves can only part
+  if the validation split differs from the training split, and it barely does.
+  The val loss improved at every one of the 32 evaluations, so `best.pt`
+  is the final checkpoint.
+- **Training was stable.** After the first 100 steps the gradient norm
+  (measured before clipping) never exceeded 1.85. It was about 0.33 at
+  steps 1,000–2,000 and 0.29 over the last 500 steps. Clipping at 1.0
+  acted during warmup (up to step 440) and once more, at step 1,300. There were no loss spikes and no NaNs.
+- **What 1.25 means.** Perplexity 3.49: on average the model is as unsure
+  as a uniform choice among 3.5 tokens, starting from 8,192. At 4.2 bytes
+  per token that is about 0.43 bits per byte of text.
+
+### Time and throughput
+
+| | |
+|---|---|
+| Throughput | 38.3k tokens/s median (33.0k–39.0k) |
+| Pure training time | 3.8 h for 8,000 steps, from the logged throughput |
+| Peak GPU memory | about 2 GB of 6 GB |
+| Compute | 6·N·D ≈ 6 × 15.7M × 524M ≈ 5 × 10¹⁶ FLOPs, about 3.6 TFLOP/s sustained |
+
+3.6 TFLOP/s is a small fraction of what the GPU reaches on one large bf16
+matmul (23.5 TFLOP/s measured). At d_model 384 the matrices are small, so
+kernel launch overhead, the explicit attention (a B·H·T·T score matrix,
+no fused attention kernel) and elementwise ops like RMSNorm and RoPE take a
+large share of the time. `torch.compile` and fused attention are the obvious
+speed-ups, but they would hide the parts this project is meant to show.
+
+### Interruption and resume
+
+The run did not go in one piece, and both problems ended up as fixes in
+the training code:
+
+1. **Throttling.** On the first start the GPU sat at 210 MHz instead of
+   ~2.5 GHz. The driver reported "SW thermal slowdown" and "SW power cap" at
+   48 °C with an implausible ~90 W power reading. Stopping the process
+   cleared it, and a restart ran at full clock. The same flags (0x24 in
+   `nvidia-smi`) made the first sampling run (see Samples) about 10× slower.
+   If a run is much slower than its first steps, check
+   `nvidia-smi --query-gpu=clocks.sm,clocks_throttle_reasons.active --format=csv`.
+   Stopping that stalled run also showed a bug: a second Ctrl+C during the
+   checkpoint write left only a partial `last.tmp`. SIGINT is now ignored
+   while the checkpoint is saved (commit `54ef0a8`).
+2. **Stopped at step 440 with Ctrl+C** because of fan noise; the checkpoint
+   was written intact. `--resume` then failed on the GPU: `torch.load(map_location="cuda")` had
+   moved the saved state of the CPU data-sampling generator to the GPU, and
+   `Generator.set_state` only accepts a CPU tensor. It is moved back with
+   `.cpu()` now, and a CUDA test covers it (commit `731accc`).
+
+After the fix the run resumed at step 440 and continued to 8,000 with no
+visible seam in the curve (dotted line). Resume restores model, optimizer
+moments, step (and with it the LR) and the RNG state that picks the
+training windows. On CPU, a test checks that a resumed run reproduces the
+uninterrupted run's losses exactly.
+
+### Samples
+
+`python -m scripts.sample --out docs/samples.md` generates one story per
+prompt from `best.pt`, with temperature 0.8, top-k 50 and seed 1337. Each
+story starts after `<|endoftext|>`, as in training, and ends when the model
+emits `<|endoftext|>` itself. All five did, after 108 to 324 tokens. All of
+them: [`docs/samples.md`](docs/samples.md).
+
+With no prompt at all:
+
+> Once upon a time, there was a little boy named Tim. Tim was very impatient.
+> He wanted to play outside, but it was raining. His mom said, "We will go to
+> the park when the rain stops."
+>
+> At the park, Tim saw a big slide. He was so happy! He ran and climbed up the
+> slide. He slid down fast and laughed. Then, he climbed to the top of the
+> slide. Tim felt so proud.
+>
+> He got off the slide and ran back to his mom. "Look, Mom! I did it!" Tim
+> said. His mom smiled and said, "Good job, Tim! You were patient and didn't
+> give up." They went home, and Tim told all his friends about the slide.
+
+Prompt **"One day, a girl named Mia found a strange key"**:
+
+> **One day, a girl named Mia found a strange key.** She showed it to her friend,
+> Tom. Tom said, "What is that?"
+>
+> Mia did not know. She decided to look for what the key could open. She
+> looked under her bed, in her toy box, and behind her couch. But she could
+> not find it.
+>
+> Then, Mia saw her dog, Max, with the key in his mouth. She was brave, so she
+> took the key out. Mia said, "Thank you, Max!" She put the key in her pocket
+> and went to play with Tom.
+
+**What works.** Grammar and spelling are essentially perfect. Dialogue is
+punctuated correctly. Names stay consistent within a story (Tim, Mia, Max,
+Tom). Stories have a beginning, a problem and an ending, often with a moral
+in the TinyStories style ("You were patient and didn't give up"). The model
+also picks up the prompt's premise, such as a lost key that gets searched
+for or a sad dog that gets comforted.
+
+**What doesn't.** Logic and world knowledge are weak, and coherence decays
+over longer stories:
+
+- The sad dog "looked at his big screen".
+- In the 324-token park story, a man already inside the van "came out of the
+  van", and the children end up having "lost their house and their van",
+  which nothing in the story explains.
+- In the first sample, Tim is praised for being patient, although the story
+  never shows him waiting.
+- Mia searches for what the key opens, then finds the key itself in her
+  dog's mouth, although she was holding it; what it opens is never answered.
+
+This is the ordering the TinyStories paper reports: grammar appears first,
+even in models of a few million parameters, while consistency and reasoning
+need larger models.
+
+Generation here reruns the whole context for every new token (no KV cache)
+and reaches 77–103 tokens/s on the GPU. Step 6 adds the cache and measures
+the difference.
+
 ## Usage
 
 ```bash
@@ -363,8 +555,13 @@ python -m scripts.prepare_data
 
 # train; progress prints every 10 steps, Ctrl+C saves a checkpoint
 python -m scripts.train --max-steps 200 --eval-interval 50   # short smoke run
-python -m scripts.train                                       # full run
-python -m scripts.train --resume                              # continue runs/tinystories-15m/last.pt
+python -m scripts.train --max-steps 8000                      # the run in step 5 (~4 h on an RTX 4050)
+python -m scripts.train --max-steps 8000 --resume             # continue runs/tinystories-15m/last.pt
+
+# step 5 results: loss curve and sample stories (plotting needs matplotlib)
+python -m scripts.plot_loss --resumed-at 440                  # -> docs/loss_curve.png
+python -m scripts.sample --out docs/samples.md                # fixed prompt set
+python -m scripts.sample --prompt "Once upon a time" --n 3 --temperature 1.0
 ```
 
 For the GPU, install a CUDA build of PyTorch, e.g.
