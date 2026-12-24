@@ -16,7 +16,7 @@ behind it.
 | 1 | Byte-level BPE tokenizer (training, encoding, special tokens) | done |
 | 2 | Model: embeddings, RMSNorm, RoPE, causal GQA attention, SwiGLU | done |
 | 3 | Training loop: AdamW, warmup + cosine, grad clipping, mixed precision, grad accumulation | done |
-| 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | planned |
+| 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | done |
 | 5 | Train a ~15.7M model on TinyStories | planned |
 | 6 | Inference: KV cache, temperature / top-k / top-p sampling, speed benchmark | planned |
 | 7 | Ablations (√d_k scaling, RoPE, residuals), attention maps, memory accounting | planned |
@@ -289,9 +289,60 @@ state; `best.pt` is the checkpoint with the lowest validation loss. Ctrl+C
 saves `last.pt`, and a test checks that interrupting and resuming with
 `--resume` reproduces the losses of an uninterrupted run.
 
+## Step 4: loading SmolLM2-135M
+
+Code: [`llm/safetensors.py`](llm/safetensors.py), [`llm/hf.py`](llm/hf.py), [`scripts/compare_hf.py`](scripts/compare_hf.py),
+tests: [`tests/test_hf.py`](tests/test_hf.py).
+
+Before training anything, this step checks the architecture against a model
+whose output is known. [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)
+is a Llama-style model with the same building blocks: RMSNorm, half-split RoPE,
+GQA (9 query heads, 3 KV heads), SwiGLU, no biases, tied embeddings. Its
+config maps one-to-one onto `ModelConfig` (d_model 576, 30 layers, FFN 1536,
+vocabulary 49,152, θ = 100,000), and `ModelConfig.param_count()` gives
+134,515,008 for it, the "135M" in its name.
+
+**No conversion of tensors.** Loading is only a renaming of state-dict keys
+(`model.layers.{i}.self_attn.q_proj.weight` → `blocks.{i}.attn.wq.weight`, ...).
+Nothing is transposed or permuted, because `nn.Linear` stores (out, in) on
+both sides, the RoPE pairing is the same, and query heads map onto KV heads
+in the same order. Missing or unexpected keys and shape mismatches raise an
+error instead of loading silently.
+
+**safetensors from scratch.** The checkpoint format is an 8-byte header
+length, a JSON table of `{name: dtype, shape, byte offsets}`, then raw
+little-endian bytes. `llm/safetensors.py` reads and writes it with `struct`,
+`json` and `torch.frombuffer` (40 lines). Unlike a pickle, loading it cannot
+run code.
+
+**Result** (`python -m scripts.compare_hf`, float32, same 11-token prompt in
+our model and in `transformers`' `LlamaForCausalLM`):
+
+| | GPU (RTX 4050) | CPU |
+|---|---|---|
+| Parameters | 134,515,008 / 134,515,008 | |
+| Max \|logit difference\| | 2.7e-5 | 4.5e-5 |
+| Mean \|logit difference\| | 3.8e-6 | |
+| Same top-1 token | 100% of positions | 100% |
+
+Logits are about 28 in magnitude, so the difference is floating-point
+rounding (different matmul and softmax orderings), not a modelling error.
+Greedy decoding from our code:
+
+> Once upon a time, there was a little robot who lived in a big house. The
+> house was so big that it took up all the room inside. The robot had a big
+> brain, which was very
+
+The test suite does the same check without downloading anything: it builds a
+small random `LlamaForCausalLM`, loads its weights into our model and
+compares logits (tolerance 1e-5). CI installs `transformers` for that test
+only; the model code itself does not depend on it.
+
 ## Usage
 
 ```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows; on Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 pytest -q
 
@@ -301,6 +352,11 @@ python -m scripts.download_tinystories
 # train the 8k tokenizer on the first 100 MB of the train split,
 # then report bytes per token on the validation split
 python -m scripts.train_tokenizer --vocab-size 8192 --max-mb 100
+
+# step 4: load SmolLM2-135M into our code and compare with Hugging Face
+pip install transformers
+python -m scripts.download_smollm2      # ~270 MB into checkpoints/SmolLM2-135M/
+python -m scripts.compare_hf
 
 # tokenize train and valid into data/tinystories/{train,valid}.bin
 python -m scripts.prepare_data
@@ -345,6 +401,7 @@ logits = model(torch.tensor([ids]))       # (1, T, 8192)
 - Shazeer. *GLU Variants Improve Transformer*, 2020.
 - Press, Wolf. *Using the Output Embedding to Improve Language Models*, 2017.
 - Loshchilov, Hutter. *Decoupled Weight Decay Regularization*, 2019 (AdamW).
+- Allal et al. *SmolLM2: When Smol Goes Big*, 2025.
 - Ainslie et al. *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*, 2023.
 
 ## License
