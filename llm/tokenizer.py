@@ -54,6 +54,8 @@ class BPETokenizer:
         self._split = regex.compile(pattern)
         self.merges: dict[Pair, int] = {}  # (left, right) -> merged id; id order = merge rank
         self.vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+        self.special_tokens: dict[str, int] = {}
+        self._cache: dict[str, list[int]] = {}
 
     # ------------------------------------------------------------------ training
     def train(self, texts: Iterable[str], vocab_size: int, verbose: bool = False) -> None:
@@ -85,6 +87,8 @@ class BPETokenizer:
 
         self.merges = {}
         self.vocab = {i: bytes([i]) for i in range(256)}
+        self.special_tokens = {}
+        self._cache = {}
         for k in range(num_merges):
             if not pair_counts:
                 break  # every chunk is a single token; nothing left to merge
@@ -114,6 +118,79 @@ class BPETokenizer:
             if verbose and (k + 1) % 500 == 0:
                 print(f"merge {k + 1}/{num_merges}: {self.vocab[new_id]!r} (count {best_count})")
 
+    def add_special_tokens(self, tokens: Iterable[str]) -> None:
+        """Append special tokens (e.g. "<|endoftext|>") after the learned merges.
+
+        Special tokens are never produced by BPE; they are matched as whole
+        strings before the regex split, so "<|endoftext|>" becomes one id
+        instead of the 7+ ids its characters would otherwise need.
+        """
+        for t in tokens:
+            if t not in self.special_tokens:
+                self.special_tokens[t] = len(self.vocab) + len(self.special_tokens)
+
     @property
     def vocab_size(self) -> int:
-        return len(self.vocab)
+        return len(self.vocab) + len(self.special_tokens)
+
+    # ------------------------------------------------------------------ encoding
+    def _encode_chunk(self, chunk: str) -> list[int]:
+        """Apply merges to one regex chunk in the order they were learned.
+
+        At each step, among all adjacent pairs, merge the one with the lowest
+        rank (earliest learned). This reproduces exactly the tokenization the
+        trainer arrived at, and is how tiktoken / GPT-2 encode.
+        """
+        cached = self._cache.get(chunk)
+        if cached is not None:
+            return cached
+        ids = list(chunk.encode("utf-8"))
+        while len(ids) >= 2:
+            pair = min(zip(ids, ids[1:]), key=lambda p: self.merges.get(p, float("inf")))
+            if pair not in self.merges:
+                break
+            ids = merge_ids(ids, pair, self.merges[pair])
+        if len(self._cache) < 100_000:
+            self._cache[chunk] = ids
+        return ids
+
+    def encode_ordinary(self, text: str) -> list[int]:
+        """Encode text, treating special-token strings as plain text."""
+        out: list[int] = []
+        for chunk in self._split.findall(text):
+            out.extend(self._encode_chunk(chunk))
+        return out
+
+    def encode(self, text: str, allow_special: bool = True) -> list[int]:
+        """Encode text; if `allow_special`, special-token strings map to their ids."""
+        if not allow_special or not self.special_tokens:
+            return self.encode_ordinary(text)
+        # Split on special tokens first (longest first, so overlapping names work),
+        # keeping them via the capture group.
+        names = sorted(self.special_tokens, key=len, reverse=True)
+        special = regex.compile("(" + "|".join(regex.escape(n) for n in names) + ")")
+        out: list[int] = []
+        for part in special.split(text):
+            if part in self.special_tokens:
+                out.append(self.special_tokens[part])
+            elif part:
+                out.extend(self.encode_ordinary(part))
+        return out
+
+    def decode_bytes(self, ids: Iterable[int]) -> bytes:
+        inverse_special = {i: t.encode("utf-8") for t, i in self.special_tokens.items()}
+        parts = []
+        for i in ids:
+            if i in self.vocab:
+                parts.append(self.vocab[i])
+            elif i in inverse_special:
+                parts.append(inverse_special[i])
+            else:
+                raise KeyError(f"unknown token id {i}")
+        return b"".join(parts)
+
+    def decode(self, ids: Iterable[int]) -> str:
+        # A single id can hold part of a multi-byte UTF-8 character (e.g. half of
+        # an emoji), so a slice of ids is not always valid UTF-8. "replace"
+        # inserts U+FFFD there instead of raising mid-generation.
+        return self.decode_bytes(ids).decode("utf-8", errors="replace")

@@ -67,3 +67,53 @@ def test_training_stops_when_nothing_is_left_to_merge():
 def test_vocab_size_below_byte_alphabet_is_rejected():
     with pytest.raises(ValueError):
         BPETokenizer().train(["x"], vocab_size=100)
+
+
+@pytest.fixture(scope="module")
+def trained():
+    tok = BPETokenizer()
+    tok.train(CORPUS, vocab_size=400)
+    tok.add_special_tokens(["<|endoftext|>"])
+    return tok
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Lily saw a big dog.",
+        "Unseen words: zebra, quixotic, 12345678.",
+        "Türkçe karakterler: çğıöşü İĞŞ, and emoji 🐶🌳 too.\n\n  tabs\tand  spaces ",
+        "日本語のテキスト",
+    ],
+)
+def test_roundtrip(trained, text):
+    assert trained.decode(trained.encode(text)) == text
+
+
+def test_encoding_reproduces_training_segmentation(trained):
+    """Encoding a training chunk must give the sequence the trainer ended with."""
+    word = " Lily"
+    ids = trained.encode(word)
+    assert len(ids) == 1 and trained.vocab[ids[0]] == word.encode()
+
+
+def test_trained_tokenizer_compresses(trained):
+    text = "".join(CORPUS[:3])
+    assert len(trained.encode(text)) < len(text.encode("utf-8")) / 3
+
+
+def test_special_tokens(trained):
+    eot = trained.special_tokens["<|endoftext|>"]
+    assert eot == len(trained.vocab)  # first id after the merges
+    assert trained.vocab_size == len(trained.vocab) + 1
+    ids = trained.encode("The end.<|endoftext|>Once upon")
+    assert ids.count(eot) == 1
+    assert trained.decode(ids) == "The end.<|endoftext|>Once upon"
+    assert eot not in trained.encode("<|endoftext|>", allow_special=False)
+
+
+def test_decode_partial_utf8_does_not_raise(trained):
+    ids = trained.encode("🐶")
+    assert len(ids) > 1  # emoji was not in the corpus, so it stays as raw bytes
+    assert "\ufffd" in trained.decode(ids[:1])
