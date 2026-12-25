@@ -136,6 +136,8 @@ class CausalSelfAttention(nn.Module):
         self.wk = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
         self.wv = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
         self.wo = nn.Linear(cfg.n_heads * cfg.head_dim, cfg.d_model, bias=False)
+        self.scale = 1 / math.sqrt(cfg.head_dim) if cfg.scale_attn else 1.0
+        self.use_rope = cfg.use_rope
         self.keep_attn = False  # set True to store the attention probabilities (for plotting)
         self.attn: torch.Tensor | None = None
 
@@ -153,13 +155,14 @@ class CausalSelfAttention(nn.Module):
         # Position enters only through q and k, as a rotation; v is untouched.
         # Keys are cached after the rotation, so a cached key keeps the
         # position it was computed at.
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if self.use_rope:
+            q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         if cache is not None:
             k, v = cache.update(layer, k, v)  # (B, K, S, d) with S = start + T
         S = k.size(2)
         k, v = repeat_kv(k, H // K), repeat_kv(v, H // K)
 
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(d)  # (B, H, T, S)
+        scores = (q @ k.transpose(-2, -1)) * self.scale  # (B, H, T, S)
         # Query i sits at absolute position start + i and may see keys 0..start + i.
         # A single query (T = 1, one decoding step) is the newest position and
         # sees every key, so it needs no mask.
@@ -213,9 +216,13 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(cfg)
         self.ffn_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.ffn = SwiGLU(cfg)
+        self.use_residual = cfg.use_residual
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 cache: KVCache | None = None, layer: int = 0) -> torch.Tensor:
+        if not self.use_residual:  # ablation: each sublayer's output replaces its input
+            x = self.attn(self.attn_norm(x), cos, sin, cache, layer)
+            return self.ffn(self.ffn_norm(x))
         x = x + self.attn(self.attn_norm(x), cos, sin, cache, layer)
         x = x + self.ffn(self.ffn_norm(x))
         return x

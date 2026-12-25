@@ -15,6 +15,11 @@ class ModelConfig:
     rope_theta: float = 10_000.0
     norm_eps: float = 1e-5
     tie_embeddings: bool = True
+    # Ablation switches for step 7. The defaults are the real architecture;
+    # turning one off removes that component and nothing else.
+    scale_attn: bool = True  # divide q.k by sqrt(d_k)
+    use_rope: bool = True  # rotate q and k by position; off = no position information at all
+    use_residual: bool = True  # x + sublayer(x); off = sublayer(x)
 
     def __post_init__(self):
         if self.d_model % self.n_heads:
