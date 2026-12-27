@@ -9,6 +9,36 @@ The project is built one component at a time. Each component lands as a
 small, tested commit, and this README documents the technical decisions
 behind it.
 
+## Results at a glance
+
+A 15.7M-parameter model, trained from scratch for 3.8 hours on one laptop
+GPU (RTX 4050, 6 GB), writes stories like this one. It was sampled with no
+prompt at temperature 0.8:
+
+> Once upon a time, there was a little boy named Tim. Tim was very
+> impatient. He wanted to play outside, but it was raining. His mom said,
+> "We will go to the park when the rain stops."
+>
+> At the park, Tim saw a big slide. He was so happy! He ran and climbed up
+> the slide. [...] His mom smiled and said, "Good job, Tim! You were patient
+> and didn't give up." They went home, and Tim told all his friends about
+> the slide.
+
+![Train and validation loss falling from 9 to 1.25 over 8,000 steps](docs/loss_curve.png)
+
+| | Result | Details |
+|---|---|---|
+| Correctness | SmolLM2-135M's weights, loaded into this code, give the same logits as Hugging Face `transformers` (max difference 2.7e-5, same top-1 token at every position) | [Step 4](#step-4-loading-smollm2-135m) |
+| Training | TinyStories, 524M tokens (one epoch): validation loss **1.250**, perplexity **3.49**, no overfitting and no loss spikes | [Step 5](#step-5-training-on-tinystories) |
+| Inference | the KV cache makes a decoding step at context 512 **9.4×** faster on CPU and **19.4×** faster on GPU at batch 32, with the same output token for token | [Step 6](#step-6-inference) |
+| Ablations | without residual connections the model only learns token frequencies (loss 5.90, the unigram level); without RoPE it is 0.10 nats worse; without 1/√d_k it loses nothing, because the small initialization keeps the logits small | [Step 7](#step-7-ablations-attention-maps-memory-accounting) |
+| Attention | a previous-token head (0.50 of its attention on the token before), a story-start head, and stories kept apart without a mask; no induction heads | [Step 7](#attention-maps) |
+| Memory | a measured breakdown of a training step: at context 1024, the saved attention matrices are 49% of the 4,655 MB peak, matching the formula 6 B · B·H·T²·L byte for byte | [Step 7](#memory-accounting) |
+
+Everything is implemented by hand and covered by 123 tests. That includes
+the BPE tokenizer, RMSNorm, RoPE, grouped-query attention, SwiGLU, the
+training loop, the KV cache and sampling.
+
 ## Status
 
 | Step | Component | Status |
