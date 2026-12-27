@@ -1,0 +1,531 @@
+{
+  "budget": {
+    "batch_size": 8,
+    "grad_accum": 4,
+    "seq_len": 512,
+    "max_steps": 1500,
+    "warmup_steps": 150,
+    "max_lr": 0.001,
+    "min_lr": 0.0001,
+    "eval_interval": 100,
+    "eval_batches": 20,
+    "log_interval": 10,
+    "ckpt_interval": 500
+  },
+  "summary": {
+    "baseline": {
+      "status": "finished",
+      "max_steps": 1500,
+      "final_val": 1.7416591048240662,
+      "best_val": 1.7416591048240662,
+      "final_train_avg100": 1.777331641316414,
+      "max_grad_norm_after_warmup": 1.1217706203460693,
+      "median_tok_s": 37892.397294718634
+    },
+    "no_sqrt_dk": {
+      "status": "finished",
+      "max_steps": 1500,
+      "final_val": 1.7327161967754363,
+      "best_val": 1.7327161967754363,
+      "final_train_avg100": 1.7700177788734437,
+      "max_grad_norm_after_warmup": 0.9271425604820251,
+      "median_tok_s": 38717.0780461016
+    },
+    "no_rope": {
+      "status": "finished",
+      "max_steps": 1500,
+      "final_val": 1.843696230649948,
+      "best_val": 1.843696230649948,
+      "final_train_avg100": 1.8818007469177247,
+      "max_grad_norm_after_warmup": 1.3561559915542603,
+      "median_tok_s": 40087.04447433711
+    },
+    "no_residual": {
+      "status": "finished",
+      "max_steps": 1500,
+      "final_val": 5.886804866790771,
+      "best_val": 5.88644425868988,
+      "final_train_avg100": 5.900581169128418,
+      "max_grad_norm_after_warmup": 0.3668261468410492,
+      "median_tok_s": 39092.55639919834
+    }
+  },
+  "unigram_val_loss": 5.891347219078526,
+  "eval_tokens": 819200,
+  "variants": {
+    "baseline": {
+      "val_loss": 1.776766061782837,
+      "avg_prediction_loss": 5.89568011045456,
+      "context_gain": 4.118914048671723,
+      "attention_trained": {
+        "layers": [
+          {
+            "logit_std": 1.5126218795776367,
+            "logit_absmax": 19.20094108581543,
+            "entropy_frac_of_uniform": 0.6249629259109497,
+            "max_prob": 0.3067798316478729
+          },
+          {
+            "logit_std": 1.2135170698165894,
+            "logit_absmax": 17.783733367919922,
+            "entropy_frac_of_uniform": 0.7927855253219604,
+            "max_prob": 0.168111652135849
+          },
+          {
+            "logit_std": 1.5234489440917969,
+            "logit_absmax": 18.624069213867188,
+            "entropy_frac_of_uniform": 0.74204421043396,
+            "max_prob": 0.19521288573741913
+          },
+          {
+            "logit_std": 2.1261146068573,
+            "logit_absmax": 18.315185546875,
+            "entropy_frac_of_uniform": 0.6585409045219421,
+            "max_prob": 0.25661301612854004
+          },
+          {
+            "logit_std": 2.295403242111206,
+            "logit_absmax": 17.720626831054688,
+            "entropy_frac_of_uniform": 0.6581149697303772,
+            "max_prob": 0.25005853176116943
+          },
+          {
+            "logit_std": 2.5295650959014893,
+            "logit_absmax": 18.06328582763672,
+            "entropy_frac_of_uniform": 0.4821130931377411,
+            "max_prob": 0.40463322401046753
+          },
+          {
+            "logit_std": 2.8462462425231934,
+            "logit_absmax": 21.3342227935791,
+            "entropy_frac_of_uniform": 0.4978289306163788,
+            "max_prob": 0.38780516386032104
+          },
+          {
+            "logit_std": 2.9120702743530273,
+            "logit_absmax": 20.4248104095459,
+            "entropy_frac_of_uniform": 0.4081805944442749,
+            "max_prob": 0.4707561135292053
+          }
+        ],
+        "mean_logit_std": 2.11987341940403,
+        "mean_logit_absmax": 18.933359384536743,
+        "mean_entropy_frac_of_uniform": 0.608071394264698,
+        "mean_max_prob": 0.30499630235135555
+      },
+      "attention_init": {
+        "layers": [
+          {
+            "logit_std": 0.14951230585575104,
+            "logit_absmax": 0.894243061542511,
+            "entropy_frac_of_uniform": 0.9978171586990356,
+            "max_prob": 0.016988813877105713
+          },
+          {
+            "logit_std": 0.15286900103092194,
+            "logit_absmax": 0.8597024083137512,
+            "entropy_frac_of_uniform": 0.997817873954773,
+            "max_prob": 0.01690300554037094
+          },
+          {
+            "logit_std": 0.15023483335971832,
+            "logit_absmax": 0.831572413444519,
+            "entropy_frac_of_uniform": 0.9980520606040955,
+            "max_prob": 0.01657741703093052
+          },
+          {
+            "logit_std": 0.14946597814559937,
+            "logit_absmax": 0.8768122792243958,
+            "entropy_frac_of_uniform": 0.9982168078422546,
+            "max_prob": 0.01637822762131691
+          },
+          {
+            "logit_std": 0.1562804877758026,
+            "logit_absmax": 0.8669244647026062,
+            "entropy_frac_of_uniform": 0.9982401728630066,
+            "max_prob": 0.01624668948352337
+          },
+          {
+            "logit_std": 0.1581009030342102,
+            "logit_absmax": 1.0079582929611206,
+            "entropy_frac_of_uniform": 0.9984312653541565,
+            "max_prob": 0.01598643884062767
+          },
+          {
+            "logit_std": 0.16267496347427368,
+            "logit_absmax": 0.9732902646064758,
+            "entropy_frac_of_uniform": 0.9983259439468384,
+            "max_prob": 0.016105730086565018
+          },
+          {
+            "logit_std": 0.14837178587913513,
+            "logit_absmax": 0.8604083061218262,
+            "entropy_frac_of_uniform": 0.9986253380775452,
+            "max_prob": 0.01581866294145584
+          }
+        ],
+        "mean_logit_std": 0.15343878231942654,
+        "mean_logit_absmax": 0.8963639363646507,
+        "mean_entropy_frac_of_uniform": 0.9981908276677132,
+        "mean_max_prob": 0.016375623177736998
+      }
+    },
+    "no_sqrt_dk": {
+      "val_loss": 1.7643121480941772,
+      "avg_prediction_loss": 5.895633141994477,
+      "context_gain": 4.1313209939002995,
+      "attention_trained": {
+        "layers": [
+          {
+            "logit_std": 1.7127256393432617,
+            "logit_absmax": 20.389379501342773,
+            "entropy_frac_of_uniform": 0.6146496534347534,
+            "max_prob": 0.334452748298645
+          },
+          {
+            "logit_std": 2.6139817237854004,
+            "logit_absmax": 26.8477840423584,
+            "entropy_frac_of_uniform": 0.5544178485870361,
+            "max_prob": 0.34861668944358826
+          },
+          {
+            "logit_std": 4.545135498046875,
+            "logit_absmax": 50.993621826171875,
+            "entropy_frac_of_uniform": 0.42153799533843994,
+            "max_prob": 0.4592820107936859
+          },
+          {
+            "logit_std": 5.092392444610596,
+            "logit_absmax": 37.99378967285156,
+            "entropy_frac_of_uniform": 0.36727792024612427,
+            "max_prob": 0.5056943297386169
+          },
+          {
+            "logit_std": 3.833138942718506,
+            "logit_absmax": 29.32621955871582,
+            "entropy_frac_of_uniform": 0.35968321561813354,
+            "max_prob": 0.5253421664237976
+          },
+          {
+            "logit_std": 5.296641826629639,
+            "logit_absmax": 39.3422737121582,
+            "entropy_frac_of_uniform": 0.2512449622154236,
+            "max_prob": 0.6391485333442688
+          },
+          {
+            "logit_std": 5.689436912536621,
+            "logit_absmax": 46.764312744140625,
+            "entropy_frac_of_uniform": 0.16319499909877777,
+            "max_prob": 0.7463692426681519
+          },
+          {
+            "logit_std": 4.1514997482299805,
+            "logit_absmax": 38.104286193847656,
+            "entropy_frac_of_uniform": 0.30866050720214844,
+            "max_prob": 0.5802978873252869
+          }
+        ],
+        "mean_logit_std": 4.11686909198761,
+        "mean_logit_absmax": 36.220208406448364,
+        "mean_entropy_frac_of_uniform": 0.38008338771760464,
+        "mean_max_prob": 0.5174004510045052
+      },
+      "attention_init": {
+        "layers": [
+          {
+            "logit_std": 1.1960984468460083,
+            "logit_absmax": 7.153944492340088,
+            "entropy_frac_of_uniform": 0.8678797483444214,
+            "max_prob": 0.0875420868396759
+          },
+          {
+            "logit_std": 1.2161089181900024,
+            "logit_absmax": 6.763434886932373,
+            "entropy_frac_of_uniform": 0.8676517605781555,
+            "max_prob": 0.08744573593139648
+          },
+          {
+            "logit_std": 1.2086849212646484,
+            "logit_absmax": 7.027595043182373,
+            "entropy_frac_of_uniform": 0.8752284049987793,
+            "max_prob": 0.08284153789281845
+          },
+          {
+            "logit_std": 1.2001968622207642,
+            "logit_absmax": 7.033899784088135,
+            "entropy_frac_of_uniform": 0.8847151398658752,
+            "max_prob": 0.07665889710187912
+          },
+          {
+            "logit_std": 1.2416926622390747,
+            "logit_absmax": 7.592529773712158,
+            "entropy_frac_of_uniform": 0.88570636510849,
+            "max_prob": 0.07464980334043503
+          },
+          {
+            "logit_std": 1.239883303642273,
+            "logit_absmax": 7.854328155517578,
+            "entropy_frac_of_uniform": 0.8954890370368958,
+            "max_prob": 0.06880165636539459
+          },
+          {
+            "logit_std": 1.2987439632415771,
+            "logit_absmax": 7.561746120452881,
+            "entropy_frac_of_uniform": 0.8940222859382629,
+            "max_prob": 0.06890954822301865
+          },
+          {
+            "logit_std": 1.1913446187973022,
+            "logit_absmax": 6.98952579498291,
+            "entropy_frac_of_uniform": 0.9088736176490784,
+            "max_prob": 0.06162659078836441
+          }
+        ],
+        "mean_logit_std": 1.2240942120552063,
+        "mean_logit_absmax": 7.247125506401062,
+        "mean_entropy_frac_of_uniform": 0.8849457949399948,
+        "mean_max_prob": 0.07605948206037283
+      },
+      "diff_vs_baseline": -0.012453746981918812,
+      "diff_se": 0.0008266601362265646
+    },
+    "no_rope": {
+      "val_loss": 1.8765438795089722,
+      "avg_prediction_loss": 5.8957279634475706,
+      "context_gain": 4.019184083938598,
+      "attention_trained": {
+        "layers": [
+          {
+            "logit_std": 0.5448830127716064,
+            "logit_absmax": 8.37285327911377,
+            "entropy_frac_of_uniform": 0.9450234770774841,
+            "max_prob": 0.055857181549072266
+          },
+          {
+            "logit_std": 1.0792477130889893,
+            "logit_absmax": 15.980140686035156,
+            "entropy_frac_of_uniform": 0.8327991366386414,
+            "max_prob": 0.1405801624059677
+          },
+          {
+            "logit_std": 1.5189721584320068,
+            "logit_absmax": 14.753698348999023,
+            "entropy_frac_of_uniform": 0.8969936966896057,
+            "max_prob": 0.07900544255971909
+          },
+          {
+            "logit_std": 4.753688812255859,
+            "logit_absmax": 23.550580978393555,
+            "entropy_frac_of_uniform": 0.7595272064208984,
+            "max_prob": 0.13251911103725433
+          },
+          {
+            "logit_std": 11.227367401123047,
+            "logit_absmax": 62.05227279663086,
+            "entropy_frac_of_uniform": 0.5354759097099304,
+            "max_prob": 0.2346228063106537
+          },
+          {
+            "logit_std": 8.349555015563965,
+            "logit_absmax": 62.25912094116211,
+            "entropy_frac_of_uniform": 0.4607212543487549,
+            "max_prob": 0.37030744552612305
+          },
+          {
+            "logit_std": 6.558860778808594,
+            "logit_absmax": 39.68281555175781,
+            "entropy_frac_of_uniform": 0.3863411545753479,
+            "max_prob": 0.4406692385673523
+          },
+          {
+            "logit_std": 3.8660900592803955,
+            "logit_absmax": 23.204294204711914,
+            "entropy_frac_of_uniform": 0.6143912672996521,
+            "max_prob": 0.24655044078826904
+          }
+        ],
+        "mean_logit_std": 4.737333118915558,
+        "mean_logit_absmax": 31.231972098350525,
+        "mean_entropy_frac_of_uniform": 0.6789091378450394,
+        "mean_max_prob": 0.21251397859305143
+      },
+      "attention_init": {
+        "layers": [
+          {
+            "logit_std": 0.15011176466941833,
+            "logit_absmax": 0.8369810581207275,
+            "entropy_frac_of_uniform": 0.9978136420249939,
+            "max_prob": 0.016823701560497284
+          },
+          {
+            "logit_std": 0.15273481607437134,
+            "logit_absmax": 0.8934018611907959,
+            "entropy_frac_of_uniform": 0.9978810548782349,
+            "max_prob": 0.016703849658370018
+          },
+          {
+            "logit_std": 0.15172652900218964,
+            "logit_absmax": 0.8036791682243347,
+            "entropy_frac_of_uniform": 0.9982008934020996,
+            "max_prob": 0.016302425414323807
+          },
+          {
+            "logit_std": 0.15227025747299194,
+            "logit_absmax": 0.8855738639831543,
+            "entropy_frac_of_uniform": 0.9985257983207703,
+            "max_prob": 0.015945006161928177
+          },
+          {
+            "logit_std": 0.1566230058670044,
+            "logit_absmax": 0.9683555364608765,
+            "entropy_frac_of_uniform": 0.9988088607788086,
+            "max_prob": 0.01564711332321167
+          },
+          {
+            "logit_std": 0.1531611979007721,
+            "logit_absmax": 0.7358940243721008,
+            "entropy_frac_of_uniform": 0.9991025924682617,
+            "max_prob": 0.01535838469862938
+          },
+          {
+            "logit_std": 0.16191262006759644,
+            "logit_absmax": 0.8951901197433472,
+            "entropy_frac_of_uniform": 0.999209463596344,
+            "max_prob": 0.015246240422129631
+          },
+          {
+            "logit_std": 0.15356792509555817,
+            "logit_absmax": 0.8049500584602356,
+            "entropy_frac_of_uniform": 0.9992703795433044,
+            "max_prob": 0.015150687657296658
+          }
+        ],
+        "mean_logit_std": 0.1540135145187378,
+        "mean_logit_absmax": 0.8530032113194466,
+        "mean_entropy_frac_of_uniform": 0.9986015856266022,
+        "mean_max_prob": 0.015897176112048328
+      },
+      "diff_vs_baseline": 0.09977763146162033,
+      "diff_se": 0.0009275453630834818
+    },
+    "no_residual": {
+      "val_loss": 5.900576591491699,
+      "avg_prediction_loss": 5.900576486587524,
+      "context_gain": -1.0490417512443173e-07,
+      "attention_trained": {
+        "layers": [
+          {
+            "logit_std": 0.13152500987052917,
+            "logit_absmax": 0.7376611828804016,
+            "entropy_frac_of_uniform": 0.998522937297821,
+            "max_prob": 0.01617143675684929
+          },
+          {
+            "logit_std": 0.12729188799858093,
+            "logit_absmax": 0.5465071797370911,
+            "entropy_frac_of_uniform": 0.9991698265075684,
+            "max_prob": 0.015032238326966763
+          },
+          {
+            "logit_std": 0.14563195407390594,
+            "logit_absmax": 0.5171337723731995,
+            "entropy_frac_of_uniform": 0.998887300491333,
+            "max_prob": 0.015395785681903362
+          },
+          {
+            "logit_std": 0.12017478048801422,
+            "logit_absmax": 0.3911224901676178,
+            "entropy_frac_of_uniform": 0.9992513656616211,
+            "max_prob": 0.01473479624837637
+          },
+          {
+            "logit_std": 0.11039058119058609,
+            "logit_absmax": 0.47556576132774353,
+            "entropy_frac_of_uniform": 0.9992008805274963,
+            "max_prob": 0.01474352553486824
+          },
+          {
+            "logit_std": 0.10852944105863571,
+            "logit_absmax": 0.4489089250564575,
+            "entropy_frac_of_uniform": 0.9991775155067444,
+            "max_prob": 0.014877980574965477
+          },
+          {
+            "logit_std": 0.12248079478740692,
+            "logit_absmax": 0.3812408745288849,
+            "entropy_frac_of_uniform": 0.9990503787994385,
+            "max_prob": 0.015036660246551037
+          },
+          {
+            "logit_std": 0.13587108254432678,
+            "logit_absmax": 0.5057199001312256,
+            "entropy_frac_of_uniform": 0.9985907673835754,
+            "max_prob": 0.01547447219491005
+          }
+        ],
+        "mean_logit_std": 0.12523694150149822,
+        "mean_logit_absmax": 0.5004825107753277,
+        "mean_entropy_frac_of_uniform": 0.9989813715219498,
+        "mean_max_prob": 0.015183361945673823
+      },
+      "attention_init": {
+        "layers": [
+          {
+            "logit_std": 0.14951230585575104,
+            "logit_absmax": 0.894243061542511,
+            "entropy_frac_of_uniform": 0.9978171586990356,
+            "max_prob": 0.016988813877105713
+          },
+          {
+            "logit_std": 0.1364946961402893,
+            "logit_absmax": 0.648296058177948,
+            "entropy_frac_of_uniform": 0.9987795352935791,
+            "max_prob": 0.01567365601658821
+          },
+          {
+            "logit_std": 0.14215800166130066,
+            "logit_absmax": 0.6724734902381897,
+            "entropy_frac_of_uniform": 0.9987049698829651,
+            "max_prob": 0.015629200264811516
+          },
+          {
+            "logit_std": 0.1498073935508728,
+            "logit_absmax": 0.7389013171195984,
+            "entropy_frac_of_uniform": 0.9987695813179016,
+            "max_prob": 0.015378649346530437
+          },
+          {
+            "logit_std": 0.14152155816555023,
+            "logit_absmax": 0.6989906430244446,
+            "entropy_frac_of_uniform": 0.9988408088684082,
+            "max_prob": 0.015221355482935905
+          },
+          {
+            "logit_std": 0.1500353366136551,
+            "logit_absmax": 0.6475085616111755,
+            "entropy_frac_of_uniform": 0.9988031983375549,
+            "max_prob": 0.015175065025687218
+          },
+          {
+            "logit_std": 0.13268119096755981,
+            "logit_absmax": 0.6262710094451904,
+            "entropy_frac_of_uniform": 0.998977780342102,
+            "max_prob": 0.01514316163957119
+          },
+          {
+            "logit_std": 0.15252122282981873,
+            "logit_absmax": 0.6367067098617554,
+            "entropy_frac_of_uniform": 0.9987403154373169,
+            "max_prob": 0.015192300081253052
+          }
+        ],
+        "mean_logit_std": 0.1443414632230997,
+        "mean_logit_absmax": 0.6954238563776016,
+        "mean_entropy_frac_of_uniform": 0.9986791685223579,
+        "mean_max_prob": 0.015550275216810405
+      },
+      "diff_vs_baseline": 4.1238112449646,
+      "diff_se": 0.004337132442742586
+    }
+  }
+}
