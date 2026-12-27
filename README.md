@@ -19,7 +19,7 @@ behind it.
 | 4 | Load SmolLM2-135M weights into this code and match Hugging Face logits | done |
 | 5 | Train a ~15.7M model on TinyStories: val loss 1.250 (perplexity 3.49) after 8,000 steps | done |
 | 6 | Inference: KV cache, temperature / top-k / top-p sampling, speed benchmark | done |
-| 7 | Ablations (√d_k scaling, RoPE, residuals), attention maps, memory accounting | planned |
+| 7 | Ablations (√d_k scaling, RoPE, residuals), attention maps, memory accounting | done |
 
 ## Target model
 
@@ -687,6 +687,250 @@ and mask the unused part), or `torch.compile` to fuse kernels. Both would
 hide the step-by-step code this project is written to show, so they are
 left out.
 
+## Step 7: ablations, attention maps, memory accounting
+
+Three questions about the trained model and its architecture:
+
+- What does each design choice buy? Remove it and retrain.
+- What do the attention heads actually do?
+- Where does the GPU memory of a training step go?
+
+### Ablations
+
+`python -m scripts.ablate` trains four variants of the step-5 model for
+1,500 steps each. `ModelConfig` has three switches, each of which removes
+one component:
+
+| Variant | Switch | What changes |
+|---|---|---|
+| baseline | | the step-5 architecture |
+| no 1/√d_k | `scale_attn=False` | logits are `q·k` instead of `q·k / 8` |
+| no RoPE | `use_rope=False` | q and k are not rotated, so no position information is added anywhere |
+| no residuals | `use_residual=False` | `x = attn(norm(x)); x = ffn(norm(x))` instead of `x = x + …` |
+
+The switches add no parameters. All variants use the same seed, so they
+start from the same initial weights and see the same batches in the same
+order. The budget is shorter than step 5:
+
+- 8 sequences × 4 accumulation steps × 512 tokens = 16,384 tokens per step;
+- 1,500 steps, or 24.6M tokens: 4.7% of an epoch, about 11 minutes per
+  variant on the RTX 4050;
+- warmup 150 steps, then cosine from 1e-3 to 1e-4;
+- validation every 100 steps on 20 fixed batches.
+
+The baseline run was stopped once, within its first 60 steps, and resumed from its
+checkpoint. The checkpoint includes the RNG state, so the batch order is
+unchanged, and its log has no gaps.
+
+![Validation loss and gradient norm of the four variants over 1,500 steps](docs/ablations.png)
+
+`python -m scripts.ablate --analyze` then evaluates the four final
+checkpoints on 200 other validation batches (819,200 tokens), the same
+batches for every variant, and writes `docs/ablations.json`.
+
+| Variant | Val loss | Perplexity | Δ vs baseline | Context gain | Attention logit std, init → trained | Attention entropy / uniform |
+|---|---|---|---|---|---|---|
+| baseline | 1.777 | 5.91 | | 4.12 | 0.15 → 2.12 | 0.61 |
+| no 1/√d_k | 1.764 | 5.84 | −0.012 ± 0.001 | 4.13 | 1.22 → 4.12 | 0.38 |
+| no RoPE | 1.877 | 6.53 | +0.100 ± 0.001 | 4.02 | 0.15 → 4.74 | 0.68 |
+| no residuals | 5.901 | 365 | +4.124 ± 0.004 | 0.00 | 0.14 → 0.13 | 1.00 |
+| *unigram model* | *5.891* | | | *0* | | |
+
+How the columns are computed:
+
+- **Δ vs baseline:** the mean per-batch difference, with its standard error
+  over the 200 batches. The ± covers evaluation noise only. Each variant was
+  trained once, with one seed, and seed-to-seed variation is not measured.
+- **Context gain:** the loss of the model's *average* prediction (one
+  distribution used at every position) minus the loss of its real
+  predictions. It measures how much the model uses its input. Zero means
+  the output does not depend on the input at all.
+- **Unigram model:** always predicts the token frequencies of the training
+  set (add-one smoothed). It is the best possible model that ignores context.
+- **Attention columns:** the standard deviation of the logits that go into
+  the softmax, over visible (query, key) pairs, averaged over the 8 layers.
+  The entropy column is the attention entropy divided by the entropy of
+  uniform attention, log(t+1): 1 means the query spreads its attention
+  evenly over all visible keys.
+
+**No residual connections: the model learns nothing but token frequencies.**
+Its loss is flat from step 100 to step 1,500. At 5.901 it matches the
+unigram model's 5.891, and its context gain is 0.000: it outputs the same
+distribution whatever the input. The attention columns show why:
+
+1. At init, attention is uniform (entropy 1.00): every query averages the
+   value vectors of all the keys it can see.
+2. With a residual, that average is *added* to the token's own embedding.
+   Without one, it *replaces* the embedding. In layer 0, the current token
+   then makes up only 1/(t+1) of its own representation, about 1/256 on
+   average, and every position ends up with nearly the same vector: the
+   prefix mean.
+3. Nothing after layer 0 can recover the token. The only gradient that could
+   teach the attention to sharpen has to pass back through the same
+   averaging and 15 more sublayers, and it never gets going: the attention
+   stays uniform (entropy 1.00, logit std 0.13).
+4. The one improvement left to the model is a constant output that matches
+   token frequencies.
+
+The gradient norm tells the same story. It averages 51 over the first 10
+steps, where
+the large gradients go into fitting that constant output and are clipped to
+1.0. After that it falls to 0.2–0.4, well below the other variants. A
+pre-norm Transformer depends on the residual stream to carry each token's
+identity, and the gradient, through the whole depth.
+
+**No 1/√d_k: no loss at this size, and the reason is the initialization.**
+The textbook argument (Vaswani et al., 2017) assumes q and k have entries of
+variance 1. Then `q·k` sums 64 such products and has standard deviation
+√64 = 8. A softmax over logits that large is close to one-hot, and its
+gradients vanish. Dividing by √d_k brings the standard deviation back to 1.
+
+Here the entries of q and k are much smaller at init:
+
+1. RMSNorm gives each input entry an RMS of 1, and W_q has entries of
+   standard deviation 0.02.
+2. Each entry of q therefore has variance 384 · 0.02² = 0.154, a standard
+   deviation of 0.39. The same holds for k.
+3. `q·k` has variance 64 · 0.154² = 1.51, a standard deviation of **1.23**.
+   The measured value at init is 1.22 without the scale and 0.153 with it,
+   8× smaller.
+
+So removing the scale moves the initial logits from "almost uniform
+attention" (std 0.15, average top probability 0.016) to "mildly peaked"
+(std 1.2, top probability 0.076), not to saturation. The unscaled model then
+learns sharper attention:
+
+| | baseline | no 1/√d_k |
+|---|---|---|
+| Logit std after training | 2.1 | 4.1 |
+| Entropy, fraction of uniform | 0.61 | 0.38 |
+| Average top attention probability | 0.31 | 0.52 |
+
+It was well ahead early in training (val loss 3.50 against 3.67 at step 100,
+2.79 against 2.83 at step 200), level by step 500, and 0.012 lower at the
+end. With one seed per variant, that last gap does not show that removing
+the scale helps. It shows that at d_k = 64 with this initialization the
+scale is not needed.
+
+The constant 1/8 can also be absorbed into W_q, so both models can
+represent the same functions. What differs is the starting point, and how
+fast AdamW, whose steps have a fixed size in parameter units, can change the
+logit scale. The scale matters when the logits start large: with wider heads
+(the standard deviation grows like √d_k), or with an initialization that
+gives q and k unit-variance entries.
+
+**No RoPE: +0.10 nats, but the model still knows where it is.** Without RoPE
+no position information is added anywhere, yet the loss is only 0.10 worse
+(perplexity 6.53 against 5.91). The causal mask leaks position on its own
+(Haviv et al., 2022):
+
+- query t attends over exactly t+1 keys, so the output of a head that
+  averages them depends on t;
+- in the no-RoPE model, layer 0 attends almost uniformly (entropy 0.95 of
+  uniform, against 0.62 in the baseline), which is consistent with using it
+  as such a position counter.
+
+The model still uses its context almost fully: its context gain is 4.02,
+against 4.12 for the baseline. Positions inferred from the mask arrive
+later in training. The gap is 0.30 at step 100 and 0.60 at step 200, then
+0.23 at step 500, 0.13 at step 1,000 and 0.10 at step 1,500. It is still
+shrinking at the end of the budget.
+
+### Attention maps
+
+`python -m scripts.attention` runs the trained step-5 model on CPU. It plots
+four heads on a two-story text, and per-head statistics over eight
+512-token validation windows (`docs/attention_stats.json`). A training
+window starts at a random offset, so it usually spans the end of one story,
+an `<|endoftext|>` and the start of the next.
+
+![Attention probabilities of four heads on two short stories](docs/attention_maps.png)
+
+![Per-head attention to the previous token, attention to earlier stories, induction score and entropy](docs/attention_heads.png)
+
+- **Previous-token head (layer 2, head 0).** On average 0.50 of its
+  attention goes to the token right before the query; on the map it is a
+  dark sub-diagonal. Next to it, a few heads in layers 0, 3, 5, 6 and 7
+  put 0.2–0.27 on the previous token.
+- **Story-start head (layer 3, head 3).** It attends to the `<|endoftext|>`
+  that starts the query's own story: the vertical stripes below each
+  `<eot>` on the map. Over the validation windows this averages 0.09. The
+  other heads average 0.04 to 0.05 per layer.
+- **Stories stay separate, without any mask between them.** Keys from
+  earlier stories make up 67% of the visible keys, averaged over queries.
+  Layers 1–7 give them only 2.7% to 5.1% of their attention. Layer 0 gives
+  15%: it is broad, with entropy around 3.3 nats.
+- **Entropy falls with depth,** from 3.3 nats in layers 0–1 to 2.6 in layers
+  6–7. Later layers look at fewer keys.
+- **No induction heads.** In the copying test a 100-token validation passage
+  is fed twice in a row. A model with induction heads predicts the second
+  copy almost perfectly, by attending from each token to whatever followed
+  its earlier occurrence (Olsson et al., 2022). Here the loss drops only from
+  1.52 on the first copy to 1.30 on the second, and the highest induction
+  score of any head is 0.05 (layer 3, head 3). TinyStories rarely repeats a
+  long passage word for word, so 8,000 steps gave the model little reason to
+  learn copying.
+
+### Memory accounting
+
+`python -m scripts.memory` runs one bf16 training step at batch 8 and splits
+the peak GPU memory into parts:
+
+- **Static memory:** weights, AdamW state and gradients, read from the
+  parameter count.
+- **Saved activations:** every tensor autograd saves for backward, recorded
+  with `torch.autograd.graph.saved_tensors_hooks`.
+  - Each storage is counted once.
+  - Each is grouped by shape: attention matrices are (B, H, T, T), logits
+    are (B, T, V).
+  - autocast's bf16 weight copies are recognized by their `grad_fn`.
+- **Transient:** whatever else is alive at the measured peak.
+
+![Peak memory of one training step at T = 128 to 1024, by component](docs/memory.png)
+
+| MB at batch 8 | Formula | T = 128 | T = 256 | T = 512 | T = 1024 |
+|---|---|---|---|---|---|
+| Weights + AdamW m, v (fp32) | 12·P = 180 | 183 | 183 | 183 | 186 |
+| Gradients (fp32) | 4·P | 60 | 60 | 60 | 60 |
+| bf16 weight copies (autocast) | 2·(P − norm gains) | 30 | 30 | 30 | 30 |
+| Saved activations, per token | ≈ 21.8 KB · B·T·L | 170 | 340 | 682 | 1,367 |
+| Saved attention | 6 B · B·H·T²·L | 36 | 144 | 576 | 2,304 |
+| Saved log-softmax of the logits | 4 B · B·T·V | 32 | 64 | 128 | 256 |
+| Transient (during backward) | | 7 | 81 | 199 | 452 |
+| **Peak** | | **518** | **902** | **1,858** | **4,655** |
+| Attention share of the peak | | 7% | 16% | 31% | 49% |
+
+P = 15,735,168. The attention and logits formulas match the measured bytes
+exactly at every length. The rows in detail:
+
+- **Static memory: 270 MB, independent of T.** It is 12 bytes per
+  parameter for weights and Adam's two moments, 4 for gradients, and 2 for
+  autocast's bf16 copies of the weight matrices. The copies are re-made
+  every forward pass and kept for backward. The measured static row is
+  3–6 MB above 12·P; this covers the RoPE tables and allocator rounding.
+- **Per-token activations grow like T.** They come to 21.8 KB per token per
+  layer, about 57 bytes per hidden unit: the inputs of every matmul in
+  bf16, the RMSNorm inputs and the SwiGLU intermediates. Across the four
+  lengths this stays within 0.4%.
+- **Attention grows like T².** Each layer saves 6 bytes per score: the
+  softmax output in fp32, which softmax's backward needs, and a bf16 copy of
+  it, which `probs @ v` saves as its input. The scores themselves are not
+  saved. Doubling T quadruples this row: 36 → 144 → 576 → 2,304 MB.
+- **Logits: 4 bytes each.** Only `cross_entropy`'s fp32 log-softmax is kept
+  (B·T·V = 33.5M values at T = 512), not the bf16 logits.
+- **Transient memory is mostly gradients** that exist only during backward:
+  the gradient of the logits (B·T·V fp32: 64 / 128 / 256 MB at
+  T = 256 / 512 / 1024), plus the attention gradient of the layer being
+  processed (B·H·T² fp32: 12 / 48 / 192 MB).
+
+At T = 512, the length used for training, attention is already 31% of the
+peak. At T = 1024 it is about half (49%), and the step needs 4,655 of the
+GPU's 6,144 MB. Doubling the context once more would not fit. This is the term
+that FlashAttention removes. It never stores the (T, T) matrix and
+recomputes it during backward, which makes the attention row linear in T.
+The per-token row stays; activation checkpointing trades it for extra
+compute (Korthikanti et al., 2022).
+
 ## Usage
 
 ```bash
@@ -723,6 +967,12 @@ python -m scripts.sample --prompt "Once upon a time" --top-k 0 --top-p 0.9
 
 # step 6: KV cache vs. no cache -> docs/bench_generate.json, docs/kv_cache_latency.png
 python -m scripts.bench_generate
+
+# step 7: four 1,500-step ablation runs (~45 min on an RTX 4050), Ctrl+C then --resume to continue
+python -m scripts.ablate                                      # -> runs/ablations/, docs/ablations.png
+python -m scripts.ablate --analyze                            # -> docs/ablations.json
+python -m scripts.attention                                   # -> docs/attention_*.png, docs/attention_stats.json
+python -m scripts.memory                                      # -> docs/memory.json, docs/memory.png
 ```
 
 For the GPU, install a CUDA build of PyTorch, e.g.
@@ -762,6 +1012,11 @@ logits = model(torch.tensor([ids]))       # (1, T, 8192)
 - Allal et al. *SmolLM2: When Smol Goes Big*, 2025.
 - Holtzman et al. *The Curious Case of Neural Text Degeneration*, 2020 (top-p / nucleus sampling).
 - Ainslie et al. *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*, 2023.
+- He et al. *Deep Residual Learning for Image Recognition*, 2016.
+- Haviv et al. *Transformer Language Models without Positional Encodings Still Learn Positional Information*, 2022.
+- Olsson et al. *In-context Learning and Induction Heads*, 2022.
+- Dao et al. *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*, 2022.
+- Korthikanti et al. *Reducing Activation Recomputation in Large Transformer Models*, 2022.
 
 ## License
 
